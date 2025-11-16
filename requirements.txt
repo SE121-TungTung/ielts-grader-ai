@@ -3,6 +3,8 @@ transformers[torch]
 datasets
 scikit-learn
 huggingface_hub
+tqdm
+torch
 
 # API (Tuần 2)
 fastapi
