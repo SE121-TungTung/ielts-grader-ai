@@ -1,0 +1,12 @@
+# Train
+transformers[torch]
+datasets
+scikit-learn
+huggingface_hub
+
+# API (Tuần 2)
+fastapi
+uvicorn[standard]
+
+# Library
+openai

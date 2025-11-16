@@ -1,0 +1,26 @@
+# File .gitignore
+
+# Môi trường ảo
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# File hệ điều hành
+.DS_Store
+Thumbs.db
+
+# File IDE
+.vscode/
+.idea/
+
+# File dữ liệu local và model đã huấn luyện
+# (Chúng ta chỉ push code, không push data/model nặng)
+*.json
+*.csv
+best_model/
+ielts_grader_model/
+
+# File .env (chứa API keys)
+.env
