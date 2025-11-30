@@ -5,10 +5,13 @@ scikit-learn
 huggingface_hub
 tqdm
 torch
+pydantic
 
-# API (Tuần 2)
+# API
 fastapi
 uvicorn[standard]
+httpx
+python-dotenv
 
 # Library
 openai
