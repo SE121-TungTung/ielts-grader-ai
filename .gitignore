@@ -6,6 +6,7 @@ venv/
 # Python cache
 __pycache__/
 *.pyc
+.cache/
 
 # File hệ điều hành
 .DS_Store
