@@ -1,0 +1,21 @@
+# Train
+transformers[torch]
+datasets
+scikit-learn
+huggingface_hub
+tqdm
+torch
+pydantic
+
+# API
+fastapi
+uvicorn[standard]
+httpx
+python-dotenv
+
+# Library
+openai
+librosa
+openai-whisper
+numpy
+python-multipart
