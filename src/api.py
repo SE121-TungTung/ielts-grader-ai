@@ -1,5 +1,5 @@
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from pydantic import BaseModel, Field
 from transformers import pipeline
 import torch
@@ -13,11 +13,26 @@ import numpy as np
 from dotenv import load_dotenv
 from typing import Optional, List
 import uuid
+import time
+import traceback
+from collections import defaultdict
 
 try:
-    from src.pronunciation import grade_pronunciation_advanced
+    from src.pronunciation import (
+        grade_pronunciation_advanced,
+        align_phonemes_dtw,
+        compute_practice_score,
+        generate_rule_feedback,
+        analyze_sentence_stress,
+    )
 except ImportError:
-    from pronunciation import grade_pronunciation_advanced
+    from pronunciation import (
+        grade_pronunciation_advanced,
+        align_phonemes_dtw,
+        compute_practice_score,
+        generate_rule_feedback,
+        analyze_sentence_stress,
+    )
 
 load_dotenv()
 
@@ -195,6 +210,64 @@ async def generate_writing_feedback(prompt: str, essay: str, scores: WritingScor
         resp = await client.post(OPENAI_API_URL, headers={"Authorization": f"Bearer {OPENAI_API_KEY}"}, json=payload)
         return json.loads(resp.json()['choices'][0]['message']['content'])
 
+# ============================================================
+# RATE LIMITER — AI Microservice Layer
+# Sliding window per IP: tối đa 30 req/min cho practice endpoint
+# ============================================================
+_RATE_LIMIT_WINDOW_SEC = 60
+_RATE_LIMIT_MAX_REQUESTS = 30
+_rate_limit_store: dict[str, list[float]] = defaultdict(list)
+
+def _check_rate_limit(client_ip: str) -> None:
+    """Raise HTTP 429 nếu IP vượt quá giới hạn trong cửa sổ 60 giây."""
+    now = time.time()
+    window_start = now - _RATE_LIMIT_WINDOW_SEC
+    timestamps = _rate_limit_store[client_ip]
+    # Xóa timestamps cũ
+    _rate_limit_store[client_ip] = [t for t in timestamps if t > window_start]
+    if len(_rate_limit_store[client_ip]) >= _RATE_LIMIT_MAX_REQUESTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Quá nhiều yêu cầu. Vui lòng thử lại sau 60 giây."
+        )
+    _rate_limit_store[client_ip].append(now)
+
+
+# ============================================================
+# PYDANTIC SCHEMAS — 7-Component Pronunciation Practice
+# ============================================================
+class PhonemeResult(BaseModel):
+    phoneme_expected: Optional[str] = None
+    phoneme_actual: Optional[str] = None
+    is_correct: bool
+    error_type: str  # correct / substitution / deletion / insertion / stress_error
+    confidence: float  # 0.0 – 1.0
+
+
+class ComponentScores(BaseModel):
+    individual_sounds: int                   # 0-100 (luôn có)
+    word_stress: int                         # 0-100 (luôn có)
+    sentence_stress: Optional[int] = None    # 0-100 (chỉ sentence)
+    linking: Optional[int] = None            # 0-100 (chỉ sentence/phrase)
+    intonation: Optional[int] = None         # 0-100 (chỉ sentence/phrase)
+    chunking: Optional[int] = None           # 0-100 (chỉ sentence)
+    contracted_words: int = 100              # 0-100 (luôn có)
+
+
+class PronunciationPracticeResult(BaseModel):
+    target: str
+    target_type: str                          # word / phrase / sentence / ipa
+    target_ipa: str
+    actual_ipa: str
+    overall_score: int                        # 0-100 WEIGHTED final score
+    component_scores: ComponentScores         # breakdown 7 thành phần
+    phoneme_results: List[PhonemeResult]       # DTW alignment details
+    error_summary: dict                       # {deletion:N, substitution:N, ...}
+    feedback_text: str                        # Multi-section feedback tiếng Việt
+    weights_used: dict                        # Trọng số đã dùng
+    processing_time_ms: int
+
+
 app = FastAPI(title="IELTS Full-Stack AI API (V15.0)")
 
 @app.post("/grade/writing", response_model=WritingResponse)
@@ -357,6 +430,137 @@ async def grade_speaking(audio: UploadFile = File(...), prompt: str = Form(...))
         raise HTTPException(500, str(e))
     finally:
         if os.path.exists(temp_filename): os.remove(temp_filename)
+
+@app.post("/grade/pronunciation/practice", response_model=PronunciationPracticeResult)
+async def grade_pronunciation_practice(
+    request: Request,
+    audio: UploadFile = File(...),
+    target: str = Form(...),
+    target_type: str = Form("word"),
+):
+    """
+    7-Component Pronunciation Assessment.
+
+    Components:
+        1. Individual Sounds (Âm vị) — Wav2Vec2 + DTW
+        2. Word Stress (Trọng âm từ) — F0 per-syllable
+        3. Sentence Stress (Trọng âm câu) — F0 peaks
+        4. Linking (Nối âm) — Rule-based IPA boundaries
+        5. Intonation (Ngữ điệu) — F0 contour shape
+        6. Chunking (Chia đoạn) — Pause/breath groups
+        7. Contracted Words (Từ rút gọn) — Dict lookup
+
+    Weights:
+        - word:     individual_sounds 60% + word_stress 35% + contracted_words 5%
+        - phrase:   individual_sounds 35% + word_stress 20% + linking 25% + intonation 10% + contracted_words 10%
+        - sentence: individual_sounds 30% + word_stress 20% + sentence_stress 15% + linking 15% + intonation 10% + chunking 5% + contracted_words 5%
+    """
+    # Rate limit: 30 req/min per IP
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(client_ip)
+
+    # Validate target_type
+    allowed_types = {"word", "phrase", "sentence", "ipa"}
+    if target_type not in allowed_types:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target_type phải là một trong: {allowed_types}"
+        )
+
+    if not target or not target.strip():
+        raise HTTPException(status_code=422, detail="target không được để trống.")
+
+    start_ms = time.time()
+    temp_filename = f"temp_practice_{uuid.uuid4()}.wav"
+
+    try:
+        # Lưu file tạm
+        with open(temp_filename, "wb") as buffer:
+            shutil.copyfileobj(audio.file, buffer)
+
+        file_size = os.path.getsize(temp_filename)
+        if file_size == 0:
+            raise HTTPException(status_code=422, detail="File audio trống.")
+
+        # Import scorer (lazy để tránh circular import)
+        try:
+            from src.pronunciation_analysis.scorer import run_full_assessment
+        except ImportError:
+            from pronunciation_analysis.scorer import run_full_assessment
+
+        # Chạy 7-component assessment
+        result = run_full_assessment(
+            audio_path=temp_filename,
+            target_text=target,
+            target_type=target_type,
+        )
+
+        # Extract phoneme results (Component 1 details)
+        c1 = result.components.get("individual_sounds")
+        raw_results = c1.details if c1 else []
+
+        # Error summary từ phoneme results
+        error_summary: dict[str, int] = {
+            "correct": 0, "deletion": 0, "substitution": 0,
+            "insertion": 0, "stress_error": 0,
+        }
+        for r in raw_results:
+            et = r.get("error_type", "correct")
+            error_summary[et] = error_summary.get(et, 0) + 1
+
+        # Component scores
+        cs = result.component_scores
+        component_scores = ComponentScores(
+            individual_sounds=cs.get("individual_sounds", 0) or 0,
+            word_stress=cs.get("word_stress", 0) or 0,
+            sentence_stress=cs.get("sentence_stress"),
+            linking=cs.get("linking"),
+            intonation=cs.get("intonation"),
+            chunking=cs.get("chunking"),
+            contracted_words=cs.get("contracted_words", 100) or 100,
+        )
+
+        # IPA strings (từ Component 1)
+        ipa_data = grade_pronunciation_advanced(temp_filename, target)
+        actual_ipa = ipa_data.get("actual_ipa", "N/A")
+        expected_ipa = ipa_data.get("expected_ipa", "N/A")
+
+        processing_time_ms = int((time.time() - start_ms) * 1000)
+
+        return PronunciationPracticeResult(
+            target=target,
+            target_type=target_type,
+            target_ipa=expected_ipa,
+            actual_ipa=actual_ipa,
+            overall_score=result.overall_score,
+            component_scores=component_scores,
+            phoneme_results=[
+                PhonemeResult(
+                    phoneme_expected=r.get("phoneme_expected"),
+                    phoneme_actual=r.get("phoneme_actual"),
+                    is_correct=r.get("is_correct", False),
+                    error_type=r.get("error_type", "correct"),
+                    confidence=r.get("confidence", 0.0),
+                )
+                for r in raw_results
+            ],
+            error_summary=error_summary,
+            feedback_text=result.feedback_text,
+            weights_used=result.weights_used,
+            processing_time_ms=processing_time_ms,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Practice Pronunciation Error: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if os.path.exists(temp_filename):
+            os.remove(temp_filename)
+
+
 
 @app.get("/")
 def read_root():
