@@ -437,6 +437,7 @@ async def grade_pronunciation_practice(
     audio: UploadFile = File(...),
     target: str = Form(...),
     target_type: str = Form("word"),
+    accent: str = Form("US"),
 ):
     """
     7-Component Pronunciation Assessment.
@@ -493,6 +494,7 @@ async def grade_pronunciation_practice(
             audio_path=temp_filename,
             target_text=target,
             target_type=target_type,
+            accent=accent,
         )
 
         # Extract phoneme results (Component 1 details)
@@ -521,7 +523,7 @@ async def grade_pronunciation_practice(
         )
 
         # IPA strings (từ Component 1)
-        ipa_data = grade_pronunciation_advanced(temp_filename, target)
+        ipa_data = grade_pronunciation_advanced(temp_filename, target, accent=accent)
         actual_ipa = ipa_data.get("actual_ipa", "N/A")
         expected_ipa = ipa_data.get("expected_ipa", "N/A")
 

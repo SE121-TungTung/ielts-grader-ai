@@ -55,13 +55,14 @@ except Exception as e:
     print(f"Failed to load AI model: {e}")
     traceback.print_exc()
 
-def get_expected_ipa(text):
-    """Gọi subprocess espeak-ng.exe để lấy IPA chuẩn từ văn bản."""
+def get_expected_ipa(text, accent: str = "US"):
+    """Gọi subprocess espeak-ng.exe để lấy IPA chuẩn từ văn bản theo giọng US hoặc UK."""
     if not ESPEAK_PATH:
         return "N/A"
     
     try:
-        cmd = [ESPEAK_PATH, "-v", "en-us", "-q", "--ipa", text]
+        voice = "en-gb" if str(accent).upper() == "UK" else "en-us"
+        cmd = [ESPEAK_PATH, "-v", voice, "-q", "--ipa", text]
         
         startupinfo = None
         if os.name == 'nt':
@@ -85,9 +86,9 @@ def get_expected_ipa(text):
         print(f"Subprocess error: {e}")
         return "N/A"
 
-def grade_pronunciation_advanced(audio_path, reference_text):
+def grade_pronunciation_advanced(audio_path, reference_text, accent: str = "US"):
     """
-    Trả về chuỗi IPA thực tế (Audio) và IPA chuẩn (Text).
+    Trả về chuỗi IPA thực tế (Audio) và IPA chuẩn (Text theo accent US hoặc UK).
     """
     actual_ipa = "N/A"
     if model and tokenizer and feature_extractor:
@@ -105,7 +106,7 @@ def grade_pronunciation_advanced(audio_path, reference_text):
             print(f"AI IPA Error: {e}")
             actual_ipa = "Error"
 
-    expected_ipa = get_expected_ipa(reference_text)
+    expected_ipa = get_expected_ipa(reference_text, accent=accent)
 
     return {
         "actual_ipa": actual_ipa,

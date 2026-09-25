@@ -84,6 +84,7 @@ def run_full_assessment(
     audio_path: str,
     target_text: str,
     target_type: str = "word",
+    accent: str = "US",
 ) -> PronunciationScore:
     """
     Chạy đủ 7 components và tính weighted final score.
@@ -92,12 +93,13 @@ def run_full_assessment(
         audio_path: Đường dẫn file audio (wav/mp3).
         target_text: Văn bản mục tiêu.
         target_type: "word" | "phrase" | "sentence" | "ipa"
+        accent: "US" | "UK"
 
     Returns:
         PronunciationScore với overall_score, component breakdown, feedback.
     """
     # 1. IPA extraction
-    ipa_data = grade_pronunciation_advanced(audio_path, target_text)
+    ipa_data = grade_pronunciation_advanced(audio_path, target_text, accent=accent)
     actual_ipa = ipa_data.get("actual_ipa", "N/A")
     expected_ipa = ipa_data.get("expected_ipa", "N/A")
 
