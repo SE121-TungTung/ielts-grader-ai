@@ -637,13 +637,39 @@ def generate_rule_feedback(error_summary: dict, phoneme_results: list[dict]) -> 
             ap = r.get("phoneme_actual") or ""
 
             if error_type == "deletion":
-                line = f"• Bạn nuốt âm /{ep}/ (âm bị thiếu). Hãy chú ý phát âm rõ âm này."
+                if ep in ("s", "z", "t", "d", "k", "g", "l", "θ"):
+                    line = f"• Bỏ sót âm đuôi /{ep}/. Trong IELTS, nuốt phụ âm cuối làm biến đổi nghĩa từ và thì ngữ pháp. Hãy giữ khẩu hình và phát âm rõ âm đuôi này."
+                else:
+                    line = f"• Bạn nuốt mất âm /{ep}/. Hãy mở khẩu hình và phát âm đầy đủ âm này trước khi chuyển sang âm kế tiếp."
             elif error_type == "substitution":
-                line = f"• Bạn đọc /{ap}/ thay vì /{ep}/. Kiểm tra vị trí lưỡi và hình miệng khi phát âm /{ep}/."
+                # Lời khuyên khẩu hình chuyên sâu dựa trên cặp âm
+                if ep in ("θ", "ð") and ap in ("s", "t", "d", "z", "f"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Cần đưa nhẹ đầu lưỡi ra kẹp giữa hai hàm răng và đẩy luồng hơi êm qua khe răng, tránh thụt lưỡi vào trong."
+                elif ep == "ʃ" and ap in ("s", "tʃ"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Cần chu tròn môi vươn về phía trước như khi ra hiệu 'suỵt', thân lưỡi nâng cao về phía vòm họng."
+                elif ep == "s" and ap == "ʃ":
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Đang chu môi quá nhiều; hãy kéo nhẹ khóe miệng sang hai bên như cười mỉm để xì luồng gió sắc."
+                elif ep in ("tʃ", "dʒ"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Nâng đầu lưỡi chạm chân răng trên để nén hơi trong 1 tích tắc rồi mới bật xát ra ngoài với môi chu tròn."
+                elif ep == "v" and ap in ("b", "w"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Răng cửa hàm trên PHẢI chạm nhẹ vào môi dưới và đẩy luồng hơi rung, không ngậm cả hai môi lại."
+                elif ep == "æ" and ap in ("e", "ɑː", "ʌ"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Với âm /æ/ (a bẹt), cần hạ hàm dưới thật sâu và kéo rộng khóe miệng sang hai bên."
+                elif ep in ("iː", "uː", "ɔː", "ɑː", "ɜː") and ap in ("ɪ", "ʊ", "ɒ", "ʌ", "ə"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là nguyên âm dài căng; hãy ngân dài âm ít nhất 1.5 giây và giữ cơ miệng chắc."
+                elif ep in ("p", "t", "k") and ap in ("b", "d", "g"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là âm vô thanh; nén hơi và bật luồng gió mạnh mà cổ họng hoàn toàn không rung."
+                elif ep in ("b", "d", "g") and ap in ("p", "t", "k"):
+                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là âm hữu thanh; cần rung mạnh dây thanh quản khi bật âm."
+                else:
+                    line = f"• Bạn đọc lệch sang /{ap}/ thay vì /{ep}/. Hãy quan sát khẩu hình mẫu: cảm nhận vị trí tiếp xúc của lưỡi và điều chỉnh độ mở của môi."
             elif error_type == "stress_error":
-                line = f"• Sai trọng âm tại /{ep}/. Hãy nhấn mạnh hơn (hoặc nhẹ hơn) vào âm tiết này."
+                line = f"• Sai trọng âm tại âm /{ep}/. Hãy nâng cao độ giọng (pitch), kéo dài thời lượng và phát âm to hơn vào âm tiết mang trọng âm chính."
             elif error_type == "insertion":
-                line = f"• Bạn thêm âm /{ap}/ không cần thiết. Bỏ âm này khi phát âm."
+                if ap == "s":
+                    line = f"• Bạn thêm âm /s/ thừa không cần thiết (thói quen hay xì /s/ bừa bãi). Hãy ngắt âm dứt khoát theo phiên âm chuẩn."
+                else:
+                    line = f"• Bạn thêm âm /{ap}/ thừa vào từ. Tránh chèn thêm âm đệm khi phát âm."
             else:
                 continue
 
