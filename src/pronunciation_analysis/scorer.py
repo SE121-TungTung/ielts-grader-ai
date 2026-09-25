@@ -190,7 +190,7 @@ def run_full_assessment(
         comp = components.get(name)
         if comp and comp.available and comp.feedback:
             label = _COMPONENT_LABELS.get(name, name)
-            score_str = f"[{comp.score}/100]" if comp.score < 90 else "✅"
+            score_str = f"[{comp.score}/100]" if comp.score < 90 else "[Đạt]"
             feedback_sections.append(f"**{label}** {score_str}: {comp.feedback}")
 
     if not feedback_sections:

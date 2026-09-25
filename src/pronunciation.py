@@ -9,7 +9,7 @@ import shutil
 from typing import Optional
 from transformers import (
     Wav2Vec2ForCTC, 
-    AutoTokenizer, 
+    Wav2Vec2CTCTokenizer, 
     Wav2Vec2FeatureExtractor
 )
 
@@ -45,7 +45,7 @@ try:
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(MODEL_ID)
     
     print("Loading Tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    tokenizer = Wav2Vec2CTCTokenizer.from_pretrained(MODEL_ID)
     
     print("Loading Acoustic Model...")
     model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID)
@@ -53,6 +53,7 @@ try:
     print("Pronunciation module ready.")
 except Exception as e:
     print(f"Failed to load AI model: {e}")
+    traceback.print_exc()
 
 def get_expected_ipa(text):
     """Gọi subprocess espeak-ng.exe để lấy IPA chuẩn từ văn bản."""
