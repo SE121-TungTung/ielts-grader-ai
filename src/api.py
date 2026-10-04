@@ -34,6 +34,12 @@ except ImportError:
         analyze_sentence_stress,
     )
 
+# Audio preprocessing pipeline
+try:
+    from src.audio_preprocessing import preprocess_and_save
+except ImportError:
+    from audio_preprocessing import preprocess_and_save
+
 load_dotenv()
 
 SCORER_MODEL_ID_TASK1 = "diminch/ielts-task1-grader-ai-v2"
@@ -483,6 +489,12 @@ async def grade_pronunciation_practice(
         if file_size == 0:
             raise HTTPException(status_code=422, detail="File audio trống.")
 
+        # Audio preprocessing: noise reduction + VAD trim + normalization
+        try:
+            preprocess_and_save(temp_filename)
+        except Exception as e:
+            print(f"Audio preprocessing failed (using raw audio): {e}")
+
         # Import scorer (lazy để tránh circular import)
         try:
             from src.pronunciation_analysis.scorer import run_full_assessment
@@ -523,7 +535,7 @@ async def grade_pronunciation_practice(
         )
 
         # IPA strings (từ Component 1)
-        ipa_data = grade_pronunciation_advanced(temp_filename, target, accent=accent)
+        ipa_data = {"actual_ipa": result.actual_ipa, "expected_ipa": result.expected_ipa}
         actual_ipa = ipa_data.get("actual_ipa", "N/A")
         expected_ipa = ipa_data.get("expected_ipa", "N/A")
 

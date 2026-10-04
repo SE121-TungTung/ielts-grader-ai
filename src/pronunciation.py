@@ -364,6 +364,11 @@ _IPA_FEATURES: dict[str, tuple] = {
     "ə": (-1, -1, -1), "ɜː": (-1, -1, -1), "ɜ": (-1, -1, -1),
     "ʌ": (-1, -1, -1),
     "ɪə": (-1, -1, -1), "eə": (-1, -1, -1), "ʊə": (-1, -1, -1),
+    # Ký hiệu model có thể phát ra nhưng thiếu trước đây
+    "i": (-1, -1, -1), "u": (-1, -1, -1), "o": (-1, -1, -1), "a": (-1, -1, -1),
+    "ɐ": (-1, -1, -1), "ɨ": (-1, -1, -1), "ɵ": (-1, -1, -1), "ɯ": (-1, -1, -1),
+    "ɾ": (3, 0, 1), "ɫ": (3, 4, 1), "ʍ": (0, 5, 0), "x": (6, 1, 0),
+    "ɝ": (-1, -1, -1), "ɚ": (-1, -1, -1),
 }
 
 # Weights cho từng feature dimension khi tính distance
@@ -378,6 +383,10 @@ def _ipa_feature_distance(p1: str, p2: str) -> float:
     """
     if p1 == p2:
         return 0.0
+
+    # Cùng nguyên âm, chỉ khác độ dài (i vs iː) → gần đúng
+    if p1.rstrip("ː") == p2.rstrip("ː"):
+        return 0.15
 
     f1 = _IPA_FEATURES.get(p1)
     f2 = _IPA_FEATURES.get(p2)
@@ -413,13 +422,29 @@ _IPA_TOKEN_PATTERN = re.compile(
     r")"
 )
 
+_TOKEN_NORMALIZE: dict[str, list[str]] = {
+    "r": ["ɹ"], "ɡ": ["g"], "ɐ": ["ə"],
+    "ɚ": ["ə", "ɹ"], "ɝ": ["ɜː", "ɹ"],
+    "t͡ʃ": ["tʃ"], "d͡ʒ": ["dʒ"],
+}
+
+
+def _normalize_tokens(tokens: list[str]) -> list[str]:
+    """Chuẩn hoá ký hiệu để expected (eSpeak) và actual (wav2vec2) so sánh công bằng."""
+    out: list[str] = []
+    for tok in tokens:
+        out.extend(_TOKEN_NORMALIZE.get(tok, [tok]))
+    return out
+
+
 def tokenize_ipa(ipa_string: str) -> list[str]:
     """Tách chuỗi IPA thành list phoneme tokens (bao gồm stress marks)."""
     if not ipa_string or ipa_string in ("N/A", "Error"):
         return []
     # Chuẩn hoá: bỏ space thừa, giữ stress
     cleaned = ipa_string.strip()
-    return _IPA_TOKEN_PATTERN.findall(cleaned)
+    tokens = _IPA_TOKEN_PATTERN.findall(cleaned)
+    return _normalize_tokens(tokens)
 
 
 def align_phonemes_dtw(actual_ipa_str: str, expected_ipa_str: str) -> list[dict]:
@@ -463,8 +488,7 @@ def align_phonemes_dtw(actual_ipa_str: str, expected_ipa_str: str) -> list[dict]
     for tok in expected_tokens:
         if tok in _STRESS:
             # Đánh dấu phoneme liền sau là có stress
-            if expected_clean:
-                expected_stressed.add(len(expected_clean) - 1)
+            expected_stressed.add(len(expected_clean))
         else:
             expected_clean.append(tok)
 
@@ -472,58 +496,53 @@ def align_phonemes_dtw(actual_ipa_str: str, expected_ipa_str: str) -> list[dict]
     actual_clean: list[str] = []
     for tok in actual_tokens:
         if tok in _STRESS:
-            if actual_clean:
-                actual_stressed.add(len(actual_clean) - 1)
+            actual_stressed.add(len(actual_clean))
         else:
             actual_clean.append(tok)
 
     N, M = len(actual_clean), len(expected_clean)
 
-    # Build DTW cost matrix
-    INF = float("inf")
-    dtw = np.full((N + 1, M + 1), INF)
-    dtw[0, 0] = 0.0
-    for i in range(1, N + 1):
-        dtw[i, 0] = INF  # insertion penalty accumulation
-    for j in range(1, M + 1):
-        dtw[0, j] = INF  # deletion penalty accumulation
+    # Global alignment (Needleman-Wunsch có trọng số) — KHÔNG cho bỏ qua
+    # đầu/cuối chuỗi miễn phí, mỗi lần chèn/xoá phải chịu gap penalty.
+    DEL_PENALTY = 1.0   # expected có nhưng actual thiếu (nuốt âm)
+    INS_PENALTY = 0.6   # actual có thừa
 
-    # Cho phép bắt đầu matching từ bất kỳ điểm nào → dùng 0.0 ở hàng 0
-    dtw[0, :] = 0.0
+    cost = np.zeros((N + 1, M + 1))
+    back = np.zeros((N + 1, M + 1), dtype=np.int8)  # 0=diag, 1=up(insert), 2=left(delete)
+    for i in range(1, N + 1):
+        cost[i, 0] = i * INS_PENALTY
+        back[i, 0] = 1
+    for j in range(1, M + 1):
+        cost[0, j] = j * DEL_PENALTY
+        back[0, j] = 2
 
     for i in range(1, N + 1):
         for j in range(1, M + 1):
-            cost = _ipa_feature_distance(actual_clean[i - 1], expected_clean[j - 1])
-            dtw[i, j] = cost + min(
-                dtw[i - 1, j - 1],  # match/substitution
-                dtw[i - 1, j],      # insertion (extra actual phoneme)
-                dtw[i, j - 1],      # deletion (missing actual phoneme)
-            )
+            sub = _ipa_feature_distance(actual_clean[i - 1], expected_clean[j - 1])
+            diag = cost[i - 1, j - 1] + sub
+            ins = cost[i - 1, j] + INS_PENALTY
+            dele = cost[i, j - 1] + DEL_PENALTY
+            # Hoà điểm ưu tiên diagonal
+            if diag <= ins and diag <= dele:
+                cost[i, j], back[i, j] = diag, 0
+            elif ins <= dele:
+                cost[i, j], back[i, j] = ins, 1
+            else:
+                cost[i, j], back[i, j] = dele, 2
 
-    # Backtrack để tìm alignment path
     alignment: list[tuple[Optional[int], Optional[int]]] = []
     i, j = N, M
     while i > 0 or j > 0:
-        if i == 0:
-            alignment.append((None, j - 1))
-            j -= 1
-        elif j == 0:
+        move = back[i, j]
+        if move == 0:
+            alignment.append((i - 1, j - 1))
+            i -= 1; j -= 1
+        elif move == 1:
             alignment.append((i - 1, None))
             i -= 1
         else:
-            match = dtw[i - 1, j - 1]
-            insert = dtw[i - 1, j]
-            delete = dtw[i, j - 1]
-            best = min(match, insert, delete)
-            if best == match:
-                alignment.append((i - 1, j - 1))
-                i -= 1; j -= 1
-            elif best == insert:
-                alignment.append((i - 1, None))
-                i -= 1
-            else:
-                alignment.append((None, j - 1))
-                j -= 1
+            alignment.append((None, j - 1))
+            j -= 1
 
     alignment.reverse()
 
@@ -558,7 +577,7 @@ def align_phonemes_dtw(actual_ipa_str: str, expected_ipa_str: str) -> list[dict]
             # Kiểm tra stress error: expected có stress nhưng actual không (hoặc ngược lại)
             a_has_stress = ai in actual_stressed
             e_has_stress = ei in expected_stressed
-            is_stress_err = a_has_stress != e_has_stress
+            is_stress_err = bool(actual_stressed) and (a_has_stress != e_has_stress)
 
             if dist == 0.0 and not is_stress_err:
                 results.append({
@@ -591,22 +610,81 @@ def align_phonemes_dtw(actual_ipa_str: str, expected_ipa_str: str) -> list[dict]
 def compute_practice_score(phoneme_results: list[dict]) -> int:
     """
     Tính điểm 0-100 từ kết quả DTW alignment.
-    Penalties:
-      - deletion:     -10 mỗi lần
-      - substitution: -8  mỗi lần
-      - insertion:    -4  mỗi lần
-      - stress_error: -5  mỗi lần
+
+    V2 — Normalized scoring:
+    - Percentage-based thay vì penalty tuyệt đối → công bằng cho từ ngắn lẫn dài.
+    - Vietnamese accent confusion matrix: giảm penalty cho lỗi hệ thống L1 transfer
+      (ví dụ /θ/→/t/, /ð/→/d/) vì đây là đặc trưng accent, không phải lỗi nặng.
     """
-    PENALTY = {
-        "deletion": 10,
-        "substitution": 8,
-        "insertion": 4,
-        "stress_error": 5,
+    # ---------- VN Accent Confusion Matrix ----------
+    # Các cặp âm mà người Việt thường đọc lệch do L1 transfer.
+    # Value = severity (0.0 = bỏ qua, 1.0 = phạt đầy đủ)
+    _VN_ACCENT_SEVERITY: dict[tuple[str, str], float] = {
+        # θ/ð → t/d/s/z — rất phổ biến, accent feature
+        ("θ", "t"): 0.3,  ("θ", "s"): 0.3,  ("θ", "f"): 0.4,
+        ("ð", "d"): 0.3,  ("ð", "z"): 0.3,
+        # r → ɹ (model artifact, cùng phoneme thực tế)
+        ("r", "ɹ"): 0.0,  ("ɹ", "r"): 0.0,
+        # æ/ɛ confusion — rất phổ biến ở người Việt
+        ("æ", "ɛ"): 0.4,  ("ɛ", "æ"): 0.4,
+        # ʌ/ə confusion — schwa vs strut, khó phân biệt
+        ("ʌ", "ə"): 0.2,  ("ə", "ʌ"): 0.2,
+        # Long/short vowel pairs — thường lẫn nhau
+        ("iː", "ɪ"): 0.5, ("ɪ", "iː"): 0.5,
+        # Chỉ thiếu/thừa độ dài — âm đúng
+        ("iː", "i"): 0.25, ("i", "iː"): 0.25,
+        ("uː", "u"): 0.25, ("u", "uː"): 0.25,
+        ("ɑː", "ɑ"): 0.25, ("ɔː", "ɔ"): 0.25, ("ɜː", "ɜ"): 0.25,
+        ("uː", "ʊ"): 0.5, ("ʊ", "uː"): 0.5,
     }
-    score = 100
+
+    # ---------- Error weights ----------
+    ERROR_WEIGHTS = {
+        "deletion":     1.0,   # Nuốt âm = lỗi nặng nhất (ảnh hưởng nghĩa)
+        "substitution": 0.8,   # Đọc sai âm
+        "stress_error": 0.5,   # Sai trọng âm
+        "insertion":    0.4,   # Thêm âm thừa
+    }
+
+    expected_phonemes = [r for r in phoneme_results if r.get("phoneme_expected")]
+    total_expected = len(expected_phonemes)
+
+    if total_expected == 0:
+        return 100
+
+    correct_count = sum(1 for r in expected_phonemes if r.get("is_correct"))
+    # Đúng âm nhưng sai độ dài (i vs iː) → tính nửa điểm
+    correct_count += 0.5 * sum(
+        1 for r in expected_phonemes
+        if r.get("error_type") == "substitution"
+        and r.get("phoneme_actual")
+        and r["phoneme_actual"].rstrip("ː") == r["phoneme_expected"].rstrip("ː")
+    )
+    weighted_errors = 0.0
+
     for r in phoneme_results:
-        score -= PENALTY.get(r.get("error_type", "correct"), 0)
-    return max(0, min(100, score))
+        error_type = r.get("error_type", "correct")
+        if error_type == "correct":
+            continue
+
+        base_weight = ERROR_WEIGHTS.get(error_type, 0.0)
+
+        # Áp dụng VN accent severity reduction cho substitution
+        if error_type == "substitution":
+            ep = r.get("phoneme_expected", "")
+            ap = r.get("phoneme_actual", "")
+            severity = _VN_ACCENT_SEVERITY.get((ep, ap))
+            if severity is not None:
+                base_weight *= severity
+
+        weighted_errors += base_weight
+
+    # Score = base_ratio - penalty
+    base_ratio = correct_count / total_expected
+    penalty_ratio = min(1.0, weighted_errors / total_expected)
+    score = base_ratio * 70 + (1.0 - penalty_ratio) * 30  # 70% accuracy + 30% error penalty
+
+    return max(0, min(100, int(round(score))))
 
 
 

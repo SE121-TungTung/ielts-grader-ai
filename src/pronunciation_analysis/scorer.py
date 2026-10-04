@@ -78,6 +78,8 @@ class PronunciationScore:
     weights_used: dict[str, float] = field(default_factory=dict)
     feedback_text: str = ""
     target_type: str = "word"
+    actual_ipa: str = "N/A"
+    expected_ipa: str = "N/A"
 
 
 def run_full_assessment(
@@ -206,6 +208,8 @@ def run_full_assessment(
         component_scores=component_scores,
         weights_used=weights,
         feedback_text=feedback_text,
+        actual_ipa=actual_ipa,
+        expected_ipa=expected_ipa,
         target_type=target_type,
     )
 
