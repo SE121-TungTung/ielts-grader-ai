@@ -178,7 +178,11 @@ async def analyze_chart_image(image_url: str, prompt_text: str) -> str:
     async with httpx.AsyncClient(timeout=60.0) as client:
         try:
             resp = await client.post(OPENAI_API_URL, headers=headers, json=payload)
-            return resp.json()['choices'][0]['message']['content']
+            data = resp.json()
+            if resp.status_code != 200 or "choices" not in data:
+                print(f"Vision OpenAI Error ({resp.status_code}): {resp.text[:300]}")
+                return ""
+            return data['choices'][0]['message']['content']
         except Exception as e:
             print(f"Vision Error: {e}")
             return ""
@@ -259,8 +263,28 @@ async def generate_writing_feedback(prompt: str, essay: str, scores: WritingScor
         "response_format": {"type": "json_object"}
     }
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(OPENAI_API_URL, headers={"Authorization": f"Bearer {OPENAI_API_KEY}"}, json=payload)
-        return json.loads(resp.json()['choices'][0]['message']['content'])
+        try:
+            resp = await client.post(OPENAI_API_URL, headers={"Authorization": f"Bearer {OPENAI_API_KEY}"}, json=payload)
+            data = resp.json()
+            if resp.status_code != 200 or "choices" not in data:
+                print(f"Writing Feedback OpenAI Error ({resp.status_code}): {resp.text[:300]}")
+                return {
+                    "shortFeedback": {},
+                    "detailedFeedback": "",
+                    "corrections": [],
+                    "languageUpgrades": [],
+                    "upgradedVersion": None,
+                }
+            return json.loads(data['choices'][0]['message']['content'])
+        except Exception as e:
+            print(f"Writing Feedback Error: {e}")
+            return {
+                "shortFeedback": {},
+                "detailedFeedback": "",
+                "corrections": [],
+                "languageUpgrades": [],
+                "upgradedVersion": None,
+            }
 
 # ============================================================
 # RATE LIMITER — AI Microservice Layer
