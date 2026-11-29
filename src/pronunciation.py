@@ -49,6 +49,7 @@ try:
     
     print("Loading Acoustic Model...")
     model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID)
+    model.eval()
     
     print("Pronunciation module ready.")
 except Exception as e:
@@ -86,6 +87,35 @@ def get_expected_ipa(text, accent: str = "US"):
         print(f"Subprocess error: {e}")
         return "N/A"
 
+_ENGLISH_IPA_CHARS = set(
+    "iɪeɛæɑɒɔʊuʌəɜɚɝoː"
+    "pbtdkɡgf vθðszʃʒh"
+    "mnŋlrwjʔ"
+    "ˈˌ. |͡"
+)
+_ENGLISH_TOKEN_MASK: Optional[torch.Tensor] = None
+
+
+def _get_english_token_mask(tok) -> torch.Tensor:
+    """Cache mask allowing only English IPA symbols & CTC special tokens (blocks tone digits like '5')."""
+    global _ENGLISH_TOKEN_MASK
+    if _ENGLISH_TOKEN_MASK is not None:
+        return _ENGLISH_TOKEN_MASK
+    vocab = tok.get_vocab()
+    special_ids = set(getattr(tok, "all_special_ids", []) or [])
+    mask = torch.zeros(len(vocab), dtype=torch.bool)
+    for token_str, idx in vocab.items():
+        if idx in special_ids or token_str in ("<pad>", "<s>", "</s>", "<unk>", "|", " "):
+            mask[idx] = True
+            continue
+        if any(ch.isdigit() for ch in token_str):
+            continue
+        if token_str and all(ch in _ENGLISH_IPA_CHARS for ch in token_str):
+            mask[idx] = True
+    _ENGLISH_TOKEN_MASK = mask
+    return mask
+
+
 def grade_pronunciation_advanced(audio_path, reference_text, accent: str = "US"):
     """
     Trả về chuỗi IPA thực tế (Audio) và IPA chuẩn (Text theo accent US hoặc UK).
@@ -98,9 +128,13 @@ def grade_pronunciation_advanced(audio_path, reference_text, accent: str = "US")
             input_values = feature_extractor(y, sampling_rate=16000, return_tensors="pt").input_values
             with torch.no_grad():
                 logits = model(input_values).logits
+                mask = _get_english_token_mask(tokenizer).to(logits.device)
+                if mask.numel() == logits.shape[-1] and bool(mask.any()):
+                    logits = logits.masked_fill(~mask.view(1, 1, -1), -1e9)
             
             predicted_ids = torch.argmax(logits, dim=-1)
-            actual_ipa = tokenizer.batch_decode(predicted_ids, skip_special_tokens=True)[0]
+            decoded = tokenizer.batch_decode(predicted_ids, skip_special_tokens=True)[0]
+            actual_ipa = re.sub(r"[0-9]+", "", decoded).strip()
             
         except Exception as e:
             print(f"AI IPA Error: {e}")

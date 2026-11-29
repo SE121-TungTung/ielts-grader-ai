@@ -28,7 +28,7 @@ def preprocess_audio(
     vad_trim: bool = True,
     normalize: bool = True,
     noise_sample_duration: float = 0.25,
-    vad_top_db: int = 38,
+    vad_top_db: int = 42,
 ) -> np.ndarray:
     """
     Full preprocessing pipeline cho file audio.
@@ -52,7 +52,10 @@ def preprocess_audio(
         return y
 
     # 2. Noise Reduction (spectral gating)
-    # Chỉ khử nhiễu khi đoạn đầu thực sự là khoảng lặng (tránh coi tiếng nói là nhiễu)
+    # Chỉ khử nhiễu khi clip đủ dài (>= 1.8s) và đoạn đầu thực sự là khoảng lặng
+    # (clip từ đơn rất ngắn thường có âm đầu yếu như /θ, f, s/ nằm ngay trong 0.25s đầu)
+    if noise_reduce and len(y) < int(1.8 * target_sr):
+        noise_reduce = False
     if noise_reduce and _NR_AVAILABLE and len(y) > int(noise_sample_duration * target_sr):
         _head = y[: int(noise_sample_duration * target_sr)]
         _rms_head = float(np.sqrt(np.mean(_head ** 2)))

@@ -7,6 +7,7 @@ import os
 import json
 import httpx
 import shutil
+import subprocess
 import whisper
 import librosa
 import numpy as np
@@ -618,16 +619,44 @@ async def grade_pronunciation_practice(
         raise HTTPException(status_code=422, detail="target không được để trống.")
 
     start_ms = time.time()
-    temp_filename = f"temp_practice_{uuid.uuid4()}.wav"
+    raw_ext = os.path.splitext(audio.filename or "")[1].lower()
+    if not raw_ext:
+        ctype = (audio.content_type or "").lower()
+        if "webm" in ctype:
+            raw_ext = ".webm"
+        elif "ogg" in ctype:
+            raw_ext = ".ogg"
+        elif "mp4" in ctype or "m4a" in ctype:
+            raw_ext = ".m4a"
+        elif "mpeg" in ctype or "mp3" in ctype:
+            raw_ext = ".mp3"
+        else:
+            raw_ext = ".wav"
+    uid = uuid.uuid4()
+    raw_filename = f"temp_raw_{uid}{raw_ext}"
+    temp_filename = f"temp_practice_{uid}.wav"
 
     try:
-        # Lưu file tạm
-        with open(temp_filename, "wb") as buffer:
+        # Lưu file gốc giữ nguyên extension để ffmpeg decode chính xác WebM/Opus/M4A
+        with open(raw_filename, "wb") as buffer:
             shutil.copyfileobj(audio.file, buffer)
 
-        file_size = os.path.getsize(temp_filename)
+        file_size = os.path.getsize(raw_filename)
         if file_size == 0:
             raise HTTPException(status_code=422, detail="File audio trống.")
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            conv = subprocess.run(
+                [ffmpeg_bin, "-y", "-i", raw_filename, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", temp_filename],
+                capture_output=True,
+                text=True,
+            )
+            if conv.returncode != 0 or not os.path.exists(temp_filename):
+                print(f"ffmpeg conversion failed (fallback to raw): {conv.stderr[:300]}")
+                shutil.copyfile(raw_filename, temp_filename)
+        else:
+            shutil.copyfile(raw_filename, temp_filename)
 
         # Audio preprocessing: noise reduction + VAD trim + normalization
         try:
@@ -711,8 +740,9 @@ async def grade_pronunciation_practice(
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
-        if os.path.exists(temp_filename):
-            os.remove(temp_filename)
+        for tmp in (raw_filename, temp_filename):
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
 
 
