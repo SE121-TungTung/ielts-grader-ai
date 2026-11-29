@@ -607,7 +607,7 @@ async def grade_pronunciation_practice(
     _check_rate_limit(client_ip)
 
     # Validate target_type
-    allowed_types = {"word", "phrase", "sentence", "ipa"}
+    allowed_types = {"word", "phrase", "sentence", "paragraph", "ipa"}
     if target_type not in allowed_types:
         raise HTTPException(
             status_code=422,
