@@ -293,21 +293,24 @@ async def generate_writing_feedback(prompt: str, essay: str, scores: WritingScor
 # ============================================================
 _RATE_LIMIT_WINDOW_SEC = 60
 _RATE_LIMIT_MAX_REQUESTS = 30
+_DISABLE_INTERNAL_RATE_LIMIT = os.getenv("DISABLE_INTERNAL_RATE_LIMIT", "false").strip().lower() in ("1", "true", "yes", "on")
 _rate_limit_store: dict[str, list[float]] = defaultdict(list)
 
-def _check_rate_limit(client_ip: str) -> None:
-    """Raise HTTP 429 nếu IP vượt quá giới hạn trong cửa sổ 60 giây."""
+def _check_rate_limit(client_key: str) -> None:
+    """Raise HTTP 429 nếu client vượt quá giới hạn trong cửa sổ 60 giây."""
+    if _DISABLE_INTERNAL_RATE_LIMIT:
+        return
     now = time.time()
     window_start = now - _RATE_LIMIT_WINDOW_SEC
-    timestamps = _rate_limit_store[client_ip]
+    timestamps = _rate_limit_store[client_key]
     # Xóa timestamps cũ
-    _rate_limit_store[client_ip] = [t for t in timestamps if t > window_start]
-    if len(_rate_limit_store[client_ip]) >= _RATE_LIMIT_MAX_REQUESTS:
+    _rate_limit_store[client_key] = [t for t in timestamps if t > window_start]
+    if len(_rate_limit_store[client_key]) >= _RATE_LIMIT_MAX_REQUESTS:
         raise HTTPException(
             status_code=429,
             detail="Quá nhiều yêu cầu. Vui lòng thử lại sau 60 giây."
         )
-    _rate_limit_store[client_ip].append(now)
+    _rate_limit_store[client_key].append(now)
 
 
 # ============================================================
@@ -323,12 +326,12 @@ class PhonemeResult(BaseModel):
 
 class ComponentScores(BaseModel):
     individual_sounds: int                   # 0-100 (luôn có)
-    word_stress: int                         # 0-100 (luôn có)
+    word_stress: Optional[int] = None        # 0-100 (word/phrase/sentence)
     sentence_stress: Optional[int] = None    # 0-100 (chỉ sentence)
     linking: Optional[int] = None            # 0-100 (chỉ sentence/phrase)
     intonation: Optional[int] = None         # 0-100 (chỉ sentence/phrase)
     chunking: Optional[int] = None           # 0-100 (chỉ sentence)
-    contracted_words: int = 100              # 0-100 (luôn có)
+    contracted_words: Optional[int] = None   # 0-100 (word/phrase/sentence)
 
 
 class PronunciationPracticeResult(BaseModel):
@@ -603,9 +606,15 @@ async def grade_pronunciation_practice(
         - phrase:   individual_sounds 35% + word_stress 20% + linking 25% + intonation 10% + contracted_words 10%
         - sentence: individual_sounds 30% + word_stress 20% + sentence_stress 15% + linking 15% + intonation 10% + chunking 5% + contracted_words 5%
     """
-    # Rate limit: 30 req/min per IP
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    # Rate limit: 30 req/min per user/forwarded IP (disabled when DISABLE_INTERNAL_RATE_LIMIT=true)
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    forwarded_ip = forwarded_for.split(",")[0].strip() if forwarded_for else ""
+    rate_limit_key = (
+        request.headers.get("x-user-id")
+        or forwarded_ip
+        or (request.client.host if request.client else "unknown")
+    )
+    _check_rate_limit(rate_limit_key)
 
     # Validate target_type
     allowed_types = {"word", "phrase", "sentence", "paragraph", "ipa"}
@@ -694,13 +703,13 @@ async def grade_pronunciation_practice(
         # Component scores
         cs = result.component_scores
         component_scores = ComponentScores(
-            individual_sounds=cs.get("individual_sounds", 0) or 0,
-            word_stress=cs.get("word_stress", 0) or 0,
+            individual_sounds=0 if cs.get("individual_sounds") is None else cs["individual_sounds"],
+            word_stress=cs.get("word_stress"),
             sentence_stress=cs.get("sentence_stress"),
             linking=cs.get("linking"),
             intonation=cs.get("intonation"),
             chunking=cs.get("chunking"),
-            contracted_words=cs.get("contracted_words", 100) or 100,
+            contracted_words=cs.get("contracted_words"),
         )
 
         # IPA strings (từ Component 1)
@@ -749,6 +758,20 @@ async def grade_pronunciation_practice(
 @app.get("/")
 def read_root():
     return {"message": "IELTS API is running."}
+
+
+@app.get("/health")
+def health_check():
+    models = {
+        "whisper": whisper_model is not None,
+        "task1": pipelines.get("task1") is not None,
+        "task2": pipelines.get("task2") is not None,
+    }
+    return {
+        "status": "healthy" if all(models.values()) else "degraded",
+        "device": DEVICE,
+        "models": models,
+    }
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
