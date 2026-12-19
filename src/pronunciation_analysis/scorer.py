@@ -22,11 +22,13 @@ try:
     from src.pronunciation import (
         grade_pronunciation_advanced,
         get_expected_ipa,
+        generate_rule_feedback,
     )
 except ImportError:
     from pronunciation import (
         grade_pronunciation_advanced,
         get_expected_ipa,
+        generate_rule_feedback,
     )
 
 
@@ -58,6 +60,10 @@ WEIGHTS_PHRASE = {
     "contracted_words":  0.10,
 }
 
+WEIGHTS_IPA = {
+    "individual_sounds":  1.0,
+}
+
 
 def _get_weights(target_type: str) -> dict[str, float]:
     """Lấy bộ trọng số phù hợp với target_type."""
@@ -65,7 +71,9 @@ def _get_weights(target_type: str) -> dict[str, float]:
         return WEIGHTS_WORD
     elif target_type == "phrase":
         return WEIGHTS_PHRASE
-    else:  # sentence, ipa
+    elif target_type == "ipa":
+        return WEIGHTS_IPA
+    else:  # sentence, paragraph
         return WEIGHTS_SENTENCE
 
 
@@ -100,10 +108,16 @@ def run_full_assessment(
     Returns:
         PronunciationScore với overall_score, component breakdown, feedback.
     """
-    # 1. IPA extraction
-    ipa_data = grade_pronunciation_advanced(audio_path, target_text, accent=accent)
+    # 1. IPA extraction + CTC forced alignment timestamps
+    ipa_data = grade_pronunciation_advanced(
+        audio_path,
+        target_text,
+        accent=accent,
+        target_type=target_type,
+    )
     actual_ipa = ipa_data.get("actual_ipa", "N/A")
     expected_ipa = ipa_data.get("expected_ipa", "N/A")
+    word_timestamps = ipa_data.get("word_timestamps")
 
     # 2. Run all 7 components
     components: dict[str, ComponentResult] = {}
@@ -114,12 +128,13 @@ def run_full_assessment(
         expected_ipa=expected_ipa,
     )
 
-    # C2: Word Stress (luôn chạy)
+    # C2: Word Stress (luôn chạy trừ ipa)
     components["word_stress"] = word_stress.analyze(
         audio_path=audio_path,
         target_text=target_text,
         expected_ipa=expected_ipa,
         target_type=target_type,
+        word_timestamps=word_timestamps,
     )
 
     # C3: Sentence Stress (chỉ sentence)
@@ -127,6 +142,7 @@ def run_full_assessment(
         audio_path=audio_path,
         expected_ipa=expected_ipa,
         target_type=target_type,
+        word_timestamps=word_timestamps,
     )
 
     # C4: Linking (sentence/phrase)
@@ -151,11 +167,12 @@ def run_full_assessment(
         target_type=target_type,
     )
 
-    # C7: Contracted Words (luôn chạy)
+    # C7: Contracted Words (luôn chạy trừ ipa)
     components["contracted_words"] = contracted_words.analyze(
         actual_ipa=actual_ipa,
         target_text=target_text,
         target_type=target_type,
+        accent=accent,
     )
 
     # 3. Weighted final score
@@ -185,7 +202,7 @@ def run_full_assessment(
 
     overall_score = max(0, min(100, overall_score))
 
-    # 4. Aggregate feedback
+    # 4. Aggregate feedback (bao gồm rule feedback khẩu hình chuyên sâu)
     feedback_sections = []
     for name in [
         "individual_sounds", "word_stress", "sentence_stress",
@@ -196,6 +213,17 @@ def run_full_assessment(
             label = _COMPONENT_LABELS.get(name, name)
             score_str = f"[{comp.score}/100]" if comp.score < 90 else "[Đạt]"
             feedback_sections.append(f"**{label}** {score_str}: {comp.feedback}")
+
+    c1_comp = components.get("individual_sounds")
+    c1_details = c1_comp.details if c1_comp else []
+    if c1_details and any(r.get("error_type", "correct") != "correct" for r in c1_details):
+        error_summary: dict[str, int] = {}
+        for r in c1_details:
+            et = r.get("error_type", "correct")
+            error_summary[et] = error_summary.get(et, 0) + 1
+        rule_feedback = generate_rule_feedback(error_summary, c1_details)
+        if rule_feedback:
+            feedback_sections.append(f"\n**Hướng dẫn khẩu hình chi tiết**:\n{rule_feedback}")
 
     if not feedback_sections:
         feedback_text = "Tuyệt vời! Phát âm chính xác ở tất cả các thành phần."

@@ -40,6 +40,48 @@ def _get_first_phoneme(word_ipa: str) -> str | None:
     return tokens[0] if tokens else None
 
 
+def _get_prev_phoneme(word_ipa: str) -> str | None:
+    """Lấy phoneme kế cuối của từ (bỏ stress marks), phục vụ kiểm tra elision."""
+    tokens = [t for t in tokenize_ipa(word_ipa) if t not in ("ˈ", "ˌ")]
+    return tokens[-2] if len(tokens) >= 2 else None
+
+
+def _strip_len(p: str) -> str:
+    return p.rstrip("ː")
+
+
+def _tok_match(a: str, b: str, allow_vowel_len: bool = True) -> bool:
+    if a == b:
+        return True
+    if allow_vowel_len and (a in _VOWELS or b in _VOWELS):
+        return _strip_len(a) == _strip_len(b)
+    return False
+
+
+def _has_adjacent_pair(
+    tokens: list[str], first: str, second: str, allow_vowel_len: bool = True
+) -> bool:
+    for idx in range(len(tokens) - 1):
+        if _tok_match(tokens[idx], first, allow_vowel_len) and _tok_match(
+            tokens[idx + 1], second, allow_vowel_len
+        ):
+            return True
+    return False
+
+
+def _has_adjacent_triple(
+    tokens: list[str], first: str, mid: str, third: str, allow_vowel_len: bool = True
+) -> bool:
+    for idx in range(len(tokens) - 2):
+        if (
+            _tok_match(tokens[idx], first, allow_vowel_len)
+            and _tok_match(tokens[idx + 1], mid, False)
+            and _tok_match(tokens[idx + 2], third, allow_vowel_len)
+        ):
+            return True
+    return False
+
+
 def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
     """
     Detect các cơ hội nối âm giữa từng cặp từ liền kề.
@@ -49,6 +91,7 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
             word_pair: (str, str),
             pair_index: int,
             last_phoneme: str,
+            prev_phoneme: str | None,
             first_phoneme: str,
             linking_type: str,
             expected_behavior: str,
@@ -58,6 +101,7 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
 
     for i in range(len(word_ipas) - 1):
         last_p = _get_last_phoneme(word_ipas[i])
+        prev_p = _get_prev_phoneme(word_ipas[i])
         first_p = _get_first_phoneme(word_ipas[i + 1])
 
         if not last_p or not first_p:
@@ -78,10 +122,6 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
 
         # Type 3: Vowel → Vowel (intrusive /j/, /w/, /r/)
         elif last_p in _VOWELS and first_p in _VOWELS:
-            # Check for intrusive consonant
-            # High front vowels (i, ɪ, eɪ, aɪ, ɔɪ) → intrusive /j/
-            # High back vowels (u, ʊ, oʊ, aʊ) → intrusive /w/
-            # Schwa-like (ə, ɜ, ɑ) → intrusive /r/ (non-rhotic)
             HIGH_FRONT = {"iː", "ɪ", "eɪ", "aɪ", "ɔɪ", "i"}
             HIGH_BACK = {"uː", "ʊ", "oʊ", "aʊ", "u"}
             SCHWA_LIKE = {"ə", "ɜː", "ɜ", "ɑː", "ɑ"}
@@ -96,8 +136,7 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
                 linking_type = "intrusive_r"
                 expected = f"Thêm /r/ nhẹ giữa /{last_p}/ và /{first_p}/ (linking R)."
 
-        # Type 4: Stop consonant at end → check for elision  
-        # (t/d/k at end before consonant → may be unreleased)
+        # Type 4: Stop consonant at end → check for elision
         elif last_p in {"t", "d", "k"} and first_p in _CONSONANTS:
             linking_type = "elision"
             expected = f"/{last_p}/ cuối từ có thể unreleased hoặc bị nuốt trước /{first_p}/."
@@ -107,6 +146,7 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
                 "pair_index": i,
                 "word_pair": (word_ipas[i], word_ipas[i + 1]),
                 "last_phoneme": last_p,
+                "prev_phoneme": prev_p,
                 "first_phoneme": first_p,
                 "linking_type": linking_type,
                 "expected_behavior": expected,
@@ -115,27 +155,34 @@ def _detect_linking_opportunities(word_ipas: list[str]) -> list[dict]:
     return opportunities
 
 
+_INTRUSIVE_GLIDES = {
+    "intrusive_j": "j",
+    "intrusive_w": "w",
+    "intrusive_r": "ɹ",
+}
+
+
 def _check_linking_in_actual(
     actual_ipa: str,
     opportunities: list[dict],
 ) -> tuple[int, int, list[dict]]:
     """
-    Kiểm tra actual IPA có thực hiện linking đúng không.
-    Heuristic: nếu linking consonant+vowel thì expected IPA boundary
-    (pause/gap) không nên xuất hiện trong actual.
+    Kiểm tra thực tế trên actual_ipa cho cả 4 nhánh linking:
+    - consonant_vowel: last_p + first_p liền kề (cho phép biến thể độ dài nguyên âm)
+    - gemination: không tách thành 2 lần bật âm (last_p last_p) và không nuốt mất âm
+    - intrusive_j/w/r: có âm trượt (/j/, /w/, /ɹ/) hoặc nối mượt nguyên âm không kèm glottal stop ʔ
+    - elision: nối trực tiếp last_p->first_p hoặc nuốt stop để nối prev_p->first_p
 
     Returns:
         (correct_count, total_count, results)
     """
-    actual_tokens = tokenize_ipa(actual_ipa)
+    actual_tokens = [t for t in tokenize_ipa(actual_ipa) if t not in ("ˈ", "ˌ")]
     if not actual_tokens:
         return 0, len(opportunities), [
             {**opp, "is_correct": False, "reason": "no_actual_ipa"}
             for opp in opportunities
         ]
 
-    # Build actual phoneme string để search
-    actual_str = " ".join(actual_tokens)
     results = []
     correct = 0
     total = len(opportunities)
@@ -143,32 +190,44 @@ def _check_linking_in_actual(
     for opp in opportunities:
         ltype = opp["linking_type"]
         last_p = opp["last_phoneme"]
+        prev_p = opp.get("prev_phoneme")
         first_p = opp["first_phoneme"]
 
-        # Heuristic check: tìm sequence last_p + first_p liền kề trong actual
         if ltype == "consonant_vowel":
-            # Nên thấy last_p ngay trước first_p (không có gap)
-            search = f"{last_p} {first_p}"
-            found = search in actual_str
+            found = _has_adjacent_pair(actual_tokens, last_p, first_p, allow_vowel_len=True)
             results.append({**opp, "is_correct": found, "reason": "linked" if found else "gap_detected"})
             if found:
                 correct += 1
 
         elif ltype == "gemination":
-            # Chỉ 1 instance (merged) thay vì 2
-            # Đếm occurrences — nếu ≤ expected thì OK
-            results.append({**opp, "is_correct": True, "reason": "gemination_assumed_ok"})
-            correct += 1
+            if _has_adjacent_pair(actual_tokens, last_p, last_p, allow_vowel_len=False):
+                results.append({**opp, "is_correct": False, "reason": "double_release_detected"})
+            elif last_p in actual_tokens:
+                results.append({**opp, "is_correct": True, "reason": "gemination_merged"})
+                correct += 1
+            else:
+                results.append({**opp, "is_correct": False, "reason": "gemination_omitted"})
 
-        elif ltype in ("intrusive_j", "intrusive_w", "intrusive_r"):
-            # Intrusive sound khó detect → lenient
-            results.append({**opp, "is_correct": True, "reason": "intrusive_lenient"})
-            correct += 1
+        elif ltype in _INTRUSIVE_GLIDES:
+            glide = _INTRUSIVE_GLIDES[ltype]
+            if _has_adjacent_triple(actual_tokens, last_p, glide, first_p, allow_vowel_len=True):
+                results.append({**opp, "is_correct": True, "reason": "intrusive_glide_detected"})
+                correct += 1
+            elif _has_adjacent_pair(actual_tokens, last_p, first_p, allow_vowel_len=True):
+                results.append({**opp, "is_correct": True, "reason": "smooth_vowel_link"})
+                correct += 1
+            else:
+                results.append({**opp, "is_correct": False, "reason": "glottal_stop_or_break"})
 
         elif ltype == "elision":
-            # Nếu consonant bị drop → OK (elision is natural)
-            results.append({**opp, "is_correct": True, "reason": "elision_accepted"})
-            correct += 1
+            if _has_adjacent_pair(actual_tokens, last_p, first_p, allow_vowel_len=False):
+                results.append({**opp, "is_correct": True, "reason": "articulated_linked"})
+                correct += 1
+            elif prev_p and _has_adjacent_pair(actual_tokens, prev_p, first_p, allow_vowel_len=True):
+                results.append({**opp, "is_correct": True, "reason": "elision_applied"})
+                correct += 1
+            else:
+                results.append({**opp, "is_correct": False, "reason": "elision_broken_or_epenthesis"})
 
         else:
             results.append({**opp, "is_correct": True, "reason": "unknown_type"})
@@ -185,9 +244,9 @@ def analyze(
 ) -> ComponentResult:
     """
     Phân tích nối âm giữa các từ.
-    Chỉ có nghĩa với target_type="sentence".
+    Chỉ có nghĩa với target_type="sentence" hoặc "phrase".
     """
-    if target_type == "word":
+    if target_type in ("word", "ipa"):
         return ComponentResult(
             name="linking", score=100, available=False,
             feedback="", warning="Linking chỉ áp dụng cho câu/cụm từ.",

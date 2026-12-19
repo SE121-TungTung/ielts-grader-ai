@@ -91,7 +91,7 @@ def analyze(
 ) -> ComponentResult:
     """Phân tích ngữ điệu (rising/falling) dựa trên F0 contour."""
 
-    if target_type == "word":
+    if target_type in ("word", "ipa"):
         return ComponentResult(
             name="intonation", score=100, available=False,
             feedback="", warning="Intonation chỉ áp dụng cho câu.",

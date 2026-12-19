@@ -167,6 +167,49 @@ def _detect_word_boundaries(audio_path: str, n_words: int) -> list[tuple[float, 
             return []
 
 
+def _extract_pitch_contour(audio_path: str) -> tuple[np.ndarray, np.ndarray]:
+    """Trích xuất toàn bộ contour (frame_times, f0_values) chỉ 1 lần từ Parselmouth."""
+    pm = _get_parselmouth()
+    if pm is None:
+        return np.array([]), np.array([])
+    try:
+        from parselmouth.praat import call as praat_call
+        sound = pm.Sound(audio_path)
+        pitch = praat_call(sound, "To Pitch", 0.0, 75.0, 600.0)
+        n_frames = int(praat_call(pitch, "Get number of frames"))
+        if n_frames <= 0:
+            return np.array([]), np.array([])
+        times = np.empty(n_frames, dtype=np.float64)
+        vals = np.empty(n_frames, dtype=np.float64)
+        for i in range(1, n_frames + 1):
+            t = float(praat_call(pitch, "Get time from frame number", i))
+            v = praat_call(pitch, "Get value in frame", i, "Hertz")
+            times[i - 1] = t
+            vals[i - 1] = float(v) if v == v else 0.0
+        return times, vals
+    except Exception as e:
+        print(f"Pitch contour extraction error: {e}")
+        return np.array([]), np.array([])
+
+
+def _mean_f0_in_window(
+    frame_times: np.ndarray,
+    f0_values: np.ndarray,
+    start_sec: float,
+    end_sec: float,
+) -> float:
+    """Tính F0 trung bình (voiced frames > 0) trong cửa sổ thời gian [start_sec, end_sec]."""
+    if frame_times.size == 0 or f0_values.size == 0:
+        return 0.0
+    mask = (frame_times >= start_sec) & (frame_times <= end_sec) & (f0_values > 0)
+    if not np.any(mask):
+        # Mở rộng nhẹ ±15ms nếu âm tiết rất ngắn rơi giữa 2 pitch frames
+        mask = (frame_times >= start_sec - 0.015) & (frame_times <= end_sec + 0.015) & (f0_values > 0)
+    if not np.any(mask):
+        return 0.0
+    return float(np.mean(f0_values[mask]))
+
+
 def _get_f0_in_range(audio_path: str, start_sec: float, end_sec: float) -> list[float]:
     """Trích xuất F0 frames trong khoảng [start, end] giây."""
     pm = _get_parselmouth()
@@ -194,12 +237,19 @@ def analyze(
     target_text: str,
     expected_ipa: str,
     target_type: str = "word",
+    word_timestamps: Optional[list[dict]] = None,
 ) -> ComponentResult:
     """
     Phân tích trọng âm từ.
-    - Từ đơn: kiểm tra primary stress syllable có F0 peak
-    - Câu: kiểm tra từng từ trong câu
+    - Ưu tiên dùng syllable/word timestamps từ CTC Forced Alignment ánh xạ trực tiếp lên F0 contour.
+    - Fallback sang energy onset word boundaries + proportional khi chưa có CTC timestamps.
     """
+    if target_type == "ipa":
+        return ComponentResult(
+            name="word_stress", score=100, available=False,
+            feedback="", warning="Không áp dụng cho âm đơn IPA.",
+        )
+
     pm = _get_parselmouth()
     if pm is None:
         return ComponentResult(
@@ -221,14 +271,18 @@ def analyze(
                     feedback="Từ đơn 1 âm tiết — không cần kiểm tra trọng âm.",
                 )
 
-    # Detect word boundaries
-    word_bounds = _detect_word_boundaries(audio_path, len(words))
-    if not word_bounds:
-        return ComponentResult(
-            name="word_stress", score=75, available=False,
-            warning="Không detect được word boundaries từ audio.",
-            feedback="Không thể chia ranh giới từ trong audio.",
-        )
+    has_ctc = bool(word_timestamps)
+    frame_times, f0_values = _extract_pitch_contour(audio_path) if has_ctc else (np.array([]), np.array([]))
+    word_bounds: list[tuple[float, float]] = []
+
+    if not has_ctc or frame_times.size == 0:
+        word_bounds = _detect_word_boundaries(audio_path, len(words))
+        if not word_bounds and not has_ctc:
+            return ComponentResult(
+                name="word_stress", score=75, available=False,
+                warning="Không detect được word boundaries từ audio.",
+                feedback="Không thể chia ranh giới từ trong audio.",
+            )
 
     # Phân tích từng word
     details = []
@@ -236,14 +290,15 @@ def analyze(
     total_checked = 0
 
     for i, word in enumerate(words):
-        if i >= len(word_ipas) or i >= len(word_bounds):
+        if i >= len(word_ipas):
             break
 
         w_ipa = word_ipas[i]
-        n_syl = _count_syllables_ipa(w_ipa)
+        wt = word_timestamps[i] if (has_ctc and i < len(word_timestamps)) else None
+        aligned_syls = wt.get("syllables", []) if wt else []
+        n_syl = len(aligned_syls) if len(aligned_syls) >= 2 else _count_syllables_ipa(w_ipa)
 
         if n_syl <= 1:
-            # 1 syllable → auto correct (không có stress distinction)
             details.append({
                 "word": word,
                 "word_ipa": w_ipa,
@@ -251,14 +306,22 @@ def analyze(
                 "expected_stress_syllable": None,
                 "is_correct": True,
                 "reason": "monosyllabic",
+                "alignment_method": "ctc_forced_alignment" if wt else "onset_fallback",
             })
             correct_count += 1
             total_checked += 1
             continue
 
-        expected_stress_syl = _get_stressed_syllable_index(w_ipa)
+        expected_stress_syl = None
+        if aligned_syls:
+            for s_idx, syl in enumerate(aligned_syls):
+                if syl.get("is_primary_stress"):
+                    expected_stress_syl = s_idx
+                    break
         if expected_stress_syl is None:
-            # Không có stress mark trong IPA → skip
+            expected_stress_syl = _get_stressed_syllable_index(w_ipa)
+
+        if expected_stress_syl is None or expected_stress_syl >= n_syl:
             details.append({
                 "word": word,
                 "word_ipa": w_ipa,
@@ -266,12 +329,61 @@ def analyze(
                 "expected_stress_syllable": None,
                 "is_correct": True,
                 "reason": "no_stress_mark",
+                "alignment_method": "ctc_forced_alignment" if wt else "onset_fallback",
             })
             correct_count += 1
             total_checked += 1
             continue
 
-        # Lấy F0 trong word boundary
+        # Nhánh 1: CTC Forced Alignment timestamps trực tiếp
+        if len(aligned_syls) >= 2 and frame_times.size > 0:
+            syl_f0_means = [
+                _mean_f0_in_window(frame_times, f0_values, float(syl["start_sec"]), float(syl["end_sec"]))
+                for syl in aligned_syls
+            ]
+            if all(v == 0.0 for v in syl_f0_means):
+                details.append({
+                    "word": word,
+                    "word_ipa": w_ipa,
+                    "syllable_count": n_syl,
+                    "expected_stress_syllable": expected_stress_syl,
+                    "start_sec": wt.get("start_sec"),
+                    "end_sec": wt.get("end_sec"),
+                    "is_correct": True,
+                    "reason": "no_voiced_data",
+                    "alignment_method": "ctc_forced_alignment",
+                })
+                correct_count += 1
+                total_checked += 1
+                continue
+
+            actual_stress_syl = int(np.argmax(syl_f0_means))
+            is_correct = actual_stress_syl == expected_stress_syl
+            if not is_correct and max(syl_f0_means) > 0:
+                if syl_f0_means[expected_stress_syl] / max(syl_f0_means) > 0.85:
+                    is_correct = True
+
+            if is_correct:
+                correct_count += 1
+            total_checked += 1
+            details.append({
+                "word": word,
+                "word_ipa": w_ipa,
+                "syllable_count": n_syl,
+                "expected_stress_syllable": expected_stress_syl,
+                "actual_stress_syllable": actual_stress_syl,
+                "syllable_f0_means": [round(float(v), 1) for v in syl_f0_means],
+                "start_sec": wt.get("start_sec"),
+                "end_sec": wt.get("end_sec"),
+                "is_correct": is_correct,
+                "alignment_method": "ctc_forced_alignment",
+            })
+            continue
+
+        # Nhánh 2: Fallback onset boundary + proportional slicing
+        if i >= len(word_bounds):
+            break
+
         start, end = word_bounds[i]
         f0_frames = _get_f0_in_range(audio_path, start, end)
 
@@ -281,20 +393,11 @@ def analyze(
                 "word_ipa": w_ipa,
                 "syllable_count": n_syl,
                 "expected_stress_syllable": expected_stress_syl,
+                "start_sec": round(start, 4),
+                "end_sec": round(end, 4),
                 "is_correct": True,
                 "reason": "no_voiced_data",
-            })
-            correct_count += 1
-            total_checked += 1
-            continue
-
-        # Chia F0 frames thành n_syl syllable segments (proportional)
-        voiced = [v for v in f0_frames if v > 0]
-        if not voiced:
-            details.append({
-                "word": word, "word_ipa": w_ipa,
-                "syllable_count": n_syl, "expected_stress_syllable": expected_stress_syl,
-                "is_correct": True, "reason": "no_voiced_data",
+                "alignment_method": "onset_fallback",
             })
             correct_count += 1
             total_checked += 1
@@ -307,18 +410,13 @@ def analyze(
             end_frame = start_frame + frames_per_syl if s < n_syl - 1 else len(f0_frames)
             chunk = f0_frames[start_frame:end_frame]
             voiced_chunk = [v for v in chunk if v > 0]
-            syl_f0_means.append(np.mean(voiced_chunk) if voiced_chunk else 0.0)
+            syl_f0_means.append(float(np.mean(voiced_chunk)) if voiced_chunk else 0.0)
 
-        # Syllable với F0 cao nhất = stressed syllable (actual)
         if syl_f0_means:
             actual_stress_syl = int(np.argmax(syl_f0_means))
             is_correct = actual_stress_syl == expected_stress_syl
-
-            # Tolerant: nếu difference < 15% thì vẫn coi là đúng
             if not is_correct and max(syl_f0_means) > 0:
-                expected_f0 = syl_f0_means[expected_stress_syl]
-                max_f0 = max(syl_f0_means)
-                if expected_f0 / max_f0 > 0.85:
+                if syl_f0_means[expected_stress_syl] / max(syl_f0_means) > 0.85:
                     is_correct = True
         else:
             actual_stress_syl = None
@@ -335,7 +433,10 @@ def analyze(
             "expected_stress_syllable": expected_stress_syl,
             "actual_stress_syllable": actual_stress_syl,
             "syllable_f0_means": [round(v, 1) for v in syl_f0_means],
+            "start_sec": round(start, 4),
+            "end_sec": round(end, 4),
             "is_correct": is_correct,
+            "alignment_method": "onset_fallback",
         })
 
     # Score

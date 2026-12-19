@@ -116,35 +116,406 @@ def _get_english_token_mask(tok) -> torch.Tensor:
     return mask
 
 
-def grade_pronunciation_advanced(audio_path, reference_text, accent: str = "US"):
+_ALIGNMENT_VOWELS = {
+    "iː", "ɪ", "eɪ", "ɛ", "e", "æ", "ɑː", "ɑ", "ɒ", "ɔː", "ɔ",
+    "oʊ", "ɔɪ", "ʊ", "uː", "aɪ", "aʊ", "ə", "ɜː", "ɜ", "ʌ",
+    "ɪə", "eə", "ʊə", "i", "u", "a", "o", "ɐ", "ɨ", "ɵ", "ɯ", "ɝ", "ɚ",
+}
+
+_VOCAB_ALIAS_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "g": ("ɡ", "g"),
+    "ɡ": ("ɡ", "g"),
+    "r": ("ɹ", "r"),
+    "ɹ": ("ɹ", "r"),
+    "tʃ": ("tʃ", "t͡ʃ"),
+    "t͡ʃ": ("t͡ʃ", "tʃ"),
+    "dʒ": ("dʒ", "d͡ʒ"),
+    "d͡ʒ": ("d͡ʒ", "dʒ"),
+    "ɛ": ("ɛ", "e"),
+    "e": ("e", "ɛ"),
+}
+
+
+def _ctc_viterbi_align(
+    log_probs: np.ndarray,
+    token_ids: list[int],
+    blank_id: int,
+) -> list[tuple[int, int, float]]:
     """
-    Trả về chuỗi IPA thực tế (Audio) và IPA chuẩn (Text theo accent US hoặc UK).
+    Standard CTC Viterbi forced alignment over log_probs [T, V].
+    Returns list of (start_frame, end_frame, mean_log_prob) for each token in token_ids.
     """
+    if log_probs.ndim != 2:
+        return []
+    T, _ = log_probs.shape
+    L = len(token_ids)
+    if T == 0 or L == 0 or T < L:
+        return []
+
+    S = 2 * L + 1
+    # Extended sequence: [blank, tok_0, blank, tok_1, ..., blank]
+    states = np.full(S, blank_id, dtype=np.int32)
+    states[1::2] = np.asarray(token_ids, dtype=np.int32)
+
+    neg_inf = -1e9
+    dp = np.full((T, S), neg_inf, dtype=np.float64)
+    back = np.zeros((T, S), dtype=np.int32)
+
+    dp[0, 0] = float(log_probs[0, states[0]])
+    if S > 1:
+        dp[0, 1] = float(log_probs[0, states[1]])
+
+    for t in range(1, T):
+        frame_lp = log_probs[t]
+        prev = dp[t - 1]
+        for s in range(S):
+            best_prev = s
+            best_val = prev[s]
+            if s - 1 >= 0 and prev[s - 1] > best_val:
+                best_val = prev[s - 1]
+                best_prev = s - 1
+            if (
+                s >= 2
+                and states[s] != blank_id
+                and states[s] != states[s - 2]
+                and prev[s - 2] > best_val
+            ):
+                best_val = prev[s - 2]
+                best_prev = s - 2
+            if best_val > neg_inf * 0.5:
+                dp[t, s] = best_val + float(frame_lp[states[s]])
+                back[t, s] = best_prev
+
+    end_candidates = [S - 1]
+    if S >= 2:
+        end_candidates.append(S - 2)
+    cur_s = max(end_candidates, key=lambda idx: dp[T - 1, idx])
+    if dp[T - 1, cur_s] <= neg_inf * 0.5:
+        return []
+
+    path = np.zeros(T, dtype=np.int32)
+    path[T - 1] = cur_s
+    for t in range(T - 1, 0, -1):
+        cur_s = int(back[t, cur_s])
+        path[t - 1] = cur_s
+
+    # Extract contiguous frame span per token index k (state index 2*k + 1)
+    spans: list[tuple[int, int, float]] = []
+    for k in range(L):
+        target_state = 2 * k + 1
+        frames = np.where(path == target_state)[0]
+        if len(frames) == 0:
+            # Fallback if a token was somehow skipped (should not happen in valid CTC path)
+            prev_end = spans[-1][1] if spans else 0
+            f = min(T - 1, prev_end)
+            spans.append((f, f, float(log_probs[f, token_ids[k]])))
+        else:
+            start_f = int(frames[0])
+            end_f = int(frames[-1])
+            mean_lp = float(np.mean(log_probs[frames, token_ids[k]]))
+            spans.append((start_f, end_f, mean_lp))
+    return spans
+
+
+def _map_phoneme_to_vocab_ids(phoneme: str, vocab: dict[str, int]) -> list[int]:
+    """Map an IPA phoneme token to one or more CTC vocabulary token IDs."""
+    if not phoneme or phoneme in ("ˈ", "ˌ"):
+        return []
+    if phoneme in vocab:
+        return [vocab[phoneme]]
+    for cand in _VOCAB_ALIAS_CANDIDATES.get(phoneme, ()):
+        if cand in vocab:
+            return [vocab[cand]]
+    ids: list[int] = []
+    for ch in phoneme:
+        if ch in ("ˈ", "ˌ", "͡"):
+            continue
+        if ch in vocab:
+            ids.append(vocab[ch])
+        else:
+            for cand in _VOCAB_ALIAS_CANDIDATES.get(ch, ()):
+                if cand in vocab:
+                    ids.append(vocab[cand])
+                    break
+    return ids
+
+
+def _greedy_ctc_frame_spans(
+    log_probs: np.ndarray,
+    tok,
+    blank_id: int,
+    audio_duration: float,
+) -> list[dict]:
+    """Fallback greedy CTC frame spans when expected IPA cannot be forced-aligned."""
+    if log_probs.ndim != 2 or log_probs.shape[0] == 0 or audio_duration <= 0:
+        return []
+    T = log_probs.shape[0]
+    frame_dur = audio_duration / T
+    pred_ids = np.argmax(log_probs, axis=-1)
+    spans: list[dict] = []
+    cur_id: Optional[int] = None
+    start_f = 0
+    for t, tid in enumerate(pred_ids):
+        tid_int = int(tid)
+        if tid_int == blank_id:
+            if cur_id is not None:
+                end_f = t - 1
+                phon = tok.convert_ids_to_tokens([cur_id])[0]
+                mean_lp = float(np.mean(log_probs[start_f:end_f + 1, cur_id]))
+                spans.append({
+                    "phoneme": phon,
+                    "start_sec": round(start_f * frame_dur, 4),
+                    "end_sec": round((end_f + 1) * frame_dur, 4),
+                    "confidence": round(float(np.exp(mean_lp)), 4),
+                })
+                cur_id = None
+            continue
+        if tid_int != cur_id:
+            if cur_id is not None:
+                end_f = t - 1
+                phon = tok.convert_ids_to_tokens([cur_id])[0]
+                mean_lp = float(np.mean(log_probs[start_f:end_f + 1, cur_id]))
+                spans.append({
+                    "phoneme": phon,
+                    "start_sec": round(start_f * frame_dur, 4),
+                    "end_sec": round((end_f + 1) * frame_dur, 4),
+                    "confidence": round(float(np.exp(mean_lp)), 4),
+                })
+            cur_id = tid_int
+            start_f = t
+    if cur_id is not None:
+        end_f = T - 1
+        phon = tok.convert_ids_to_tokens([cur_id])[0]
+        mean_lp = float(np.mean(log_probs[start_f:end_f + 1, cur_id]))
+        spans.append({
+            "phoneme": phon,
+            "start_sec": round(start_f * frame_dur, 4),
+            "end_sec": round((end_f + 1) * frame_dur, 4),
+            "confidence": round(float(np.exp(mean_lp)), 4),
+        })
+    return spans
+
+
+def extract_ctc_alignment_timestamps(
+    logits: torch.Tensor,
+    tok,
+    expected_ipa: str,
+    audio_duration: float,
+) -> dict:
+    """
+    Extract phoneme-level and word/syllable-level timestamps directly from Wav2Vec2 CTC logits.
+    Returns:
+        {
+            "phoneme_timestamps": list[dict],
+            "word_timestamps": list[dict],
+        }
+    """
+    if logits is None or tok is None or audio_duration <= 0:
+        return {"phoneme_timestamps": [], "word_timestamps": []}
+
+    lp_tensor = torch.log_softmax(logits[0], dim=-1).detach().cpu().numpy()
+    T = lp_tensor.shape[0]
+    if T == 0:
+        return {"phoneme_timestamps": [], "word_timestamps": []}
+
+    vocab = tok.get_vocab()
+    blank_id = getattr(tok, "pad_token_id", None)
+    if blank_id is None:
+        blank_id = vocab.get("<pad>", 0)
+
+    if not expected_ipa or expected_ipa in ("N/A", "Error"):
+        return {"phoneme_timestamps": [], "word_timestamps": []}
+
+    raw_words = [w.strip() for w in expected_ipa.split() if w.strip()]
+    if not raw_words:
+        return {"phoneme_timestamps": [], "word_timestamps": []}
+
+    # Build flat list of phoneme entries with (word_idx, syllable_idx, stress flags, vocab_ids)
+    phoneme_entries: list[dict] = []
+    word_meta: list[dict] = []
+    flat_token_ids: list[int] = []
+
+    for w_idx, w_ipa in enumerate(raw_words):
+        tokens = tokenize_ipa(w_ipa)
+        syl_idx = -1
+        pending_primary = False
+        pending_secondary = False
+        # Track syllable stress per word
+        syl_stress: dict[int, tuple[bool, bool]] = {}
+        w_phonemes: list[dict] = []
+
+        for tok_str in tokens:
+            if tok_str == "ˈ":
+                pending_primary = True
+                continue
+            if tok_str == "ˌ":
+                pending_secondary = True
+                continue
+
+            is_vowel = tok_str in _ALIGNMENT_VOWELS or tok_str.rstrip("ː") in _ALIGNMENT_VOWELS
+            if is_vowel:
+                syl_idx += 1
+                syl_stress[syl_idx] = (pending_primary, pending_secondary)
+                pending_primary = False
+                pending_secondary = False
+                eff_syl = syl_idx
+            else:
+                eff_syl = max(0, syl_idx)
+
+            v_ids = _map_phoneme_to_vocab_ids(tok_str, vocab)
+            entry = {
+                "phoneme": tok_str,
+                "word_idx": w_idx,
+                "syllable_idx": eff_syl,
+                "is_vowel": is_vowel,
+                "vocab_ids": v_ids,
+                "token_start_idx": len(flat_token_ids),
+                "token_count": len(v_ids),
+            }
+            flat_token_ids.extend(v_ids)
+            w_phonemes.append(entry)
+            phoneme_entries.append(entry)
+
+        # If a word had no vowel nucleus detected, ensure syllable 0 exists
+        if syl_idx == -1 and w_phonemes:
+            syl_stress[0] = (pending_primary, pending_secondary)
+        # Apply stress flags after knowing whether onset consonants preceded stressed vowel
+        for entry in w_phonemes:
+            p_flag, s_flag = syl_stress.get(entry["syllable_idx"], (False, False))
+            entry["is_primary_stress"] = p_flag
+            entry["is_secondary_stress"] = s_flag
+
+        word_meta.append({
+            "word_idx": w_idx,
+            "word_ipa": w_ipa,
+            "syl_stress": syl_stress,
+        })
+
+    if not flat_token_ids or T < len(flat_token_ids):
+        fallback_spans = _greedy_ctc_frame_spans(lp_tensor, tok, int(blank_id), audio_duration)
+        return {"phoneme_timestamps": fallback_spans, "word_timestamps": []}
+
+    aligned_spans = _ctc_viterbi_align(lp_tensor, flat_token_ids, int(blank_id))
+    if not aligned_spans:
+        fallback_spans = _greedy_ctc_frame_spans(lp_tensor, tok, int(blank_id), audio_duration)
+        return {"phoneme_timestamps": fallback_spans, "word_timestamps": []}
+
+    frame_dur = audio_duration / T
+    phoneme_timestamps: list[dict] = []
+
+    for entry in phoneme_entries:
+        cnt = entry["token_count"]
+        if cnt <= 0:
+            continue
+        t_start = entry["token_start_idx"]
+        sub_spans = aligned_spans[t_start:t_start + cnt]
+        if not sub_spans:
+            continue
+        s_f = sub_spans[0][0]
+        e_f = sub_spans[-1][1]
+        mean_lp = float(np.mean([sp[2] for sp in sub_spans]))
+        phoneme_timestamps.append({
+            "phoneme": entry["phoneme"],
+            "word_idx": entry["word_idx"],
+            "syllable_idx": entry["syllable_idx"],
+            "start_sec": round(s_f * frame_dur, 4),
+            "end_sec": round((e_f + 1) * frame_dur, 4),
+            "confidence": round(float(np.exp(mean_lp)), 4),
+            "is_stressed": bool(entry["is_primary_stress"] or entry["is_secondary_stress"]),
+            "is_primary_stress": bool(entry["is_primary_stress"]),
+            "is_secondary_stress": bool(entry["is_secondary_stress"]),
+        })
+
+    # Aggregate into word_timestamps & syllable spans
+    word_timestamps: list[dict] = []
+    for wm in word_meta:
+        w_idx = wm["word_idx"]
+        w_phons = [pt for pt in phoneme_timestamps if pt["word_idx"] == w_idx]
+        if not w_phons:
+            continue
+        syl_map: dict[int, list[dict]] = {}
+        for pt in w_phons:
+            syl_map.setdefault(pt["syllable_idx"], []).append(pt)
+        syllables: list[dict] = []
+        for s_idx in sorted(syl_map.keys()):
+            grp = syl_map[s_idx]
+            p_stress, s_stress = wm["syl_stress"].get(s_idx, (False, False))
+            syllables.append({
+                "syllable_idx": s_idx,
+                "start_sec": min(g["start_sec"] for g in grp),
+                "end_sec": max(g["end_sec"] for g in grp),
+                "is_primary_stress": p_stress,
+                "is_secondary_stress": s_stress,
+            })
+        word_timestamps.append({
+            "word_idx": w_idx,
+            "word_ipa": wm["word_ipa"],
+            "start_sec": min(g["start_sec"] for g in w_phons),
+            "end_sec": max(g["end_sec"] for g in w_phons),
+            "syllables": syllables,
+        })
+
+    return {
+        "phoneme_timestamps": phoneme_timestamps,
+        "word_timestamps": word_timestamps,
+    }
+
+
+def grade_pronunciation_advanced(
+    audio_path,
+    reference_text,
+    accent: str = "US",
+    target_type: str = "word",
+):
+    """
+    Trả về chuỗi IPA thực tế (Audio), IPA chuẩn (Text theo accent US hoặc UK),
+    và CTC alignment timestamps ở mức phoneme / syllable / word.
+    """
+    if target_type == "ipa":
+        expected_ipa = (reference_text or "").strip().strip("/").strip() or "N/A"
+    else:
+        expected_ipa = get_expected_ipa(reference_text, accent=accent)
+
     actual_ipa = "N/A"
+    phoneme_timestamps: list[dict] = []
+    word_timestamps: list[dict] = []
+    audio_duration = 0.0
+
     if model and tokenizer and feature_extractor:
         try:
             y, sr = librosa.load(audio_path, sr=16000)
-            
+            audio_duration = float(len(y) / 16000.0) if len(y) > 0 else 0.0
+
             input_values = feature_extractor(y, sampling_rate=16000, return_tensors="pt").input_values
             with torch.no_grad():
                 logits = model(input_values).logits
                 mask = _get_english_token_mask(tokenizer).to(logits.device)
                 if mask.numel() == logits.shape[-1] and bool(mask.any()):
                     logits = logits.masked_fill(~mask.view(1, 1, -1), -1e9)
-            
+
             predicted_ids = torch.argmax(logits, dim=-1)
             decoded = tokenizer.batch_decode(predicted_ids, skip_special_tokens=True)[0]
             actual_ipa = re.sub(r"[0-9]+", "", decoded).strip()
-            
+
+            align_data = extract_ctc_alignment_timestamps(
+                logits=logits,
+                tok=tokenizer,
+                expected_ipa=expected_ipa,
+                audio_duration=audio_duration,
+            )
+            phoneme_timestamps = align_data.get("phoneme_timestamps", [])
+            word_timestamps = align_data.get("word_timestamps", [])
+
         except Exception as e:
             print(f"AI IPA Error: {e}")
             actual_ipa = "Error"
 
-    expected_ipa = get_expected_ipa(reference_text, accent=accent)
-
     return {
         "actual_ipa": actual_ipa,
-        "expected_ipa": expected_ipa
+        "expected_ipa": expected_ipa,
+        "phoneme_timestamps": phoneme_timestamps,
+        "word_timestamps": word_timestamps,
+        "audio_duration": audio_duration,
     }
 
 

@@ -3,12 +3,21 @@ Component 7: Contracted Words (Từ rút gọn) — Weight 5%
 Dict-based detection + IPA comparison.
 """
 
+import numpy as np
 from . import ComponentResult
 
 try:
-    from src.pronunciation import tokenize_ipa
+    from src.pronunciation import (
+        tokenize_ipa,
+        get_expected_ipa,
+        _ipa_feature_distance,
+    )
 except ImportError:
-    from pronunciation import tokenize_ipa
+    from pronunciation import (
+        tokenize_ipa,
+        get_expected_ipa,
+        _ipa_feature_distance,
+    )
 
 # ============================================================
 # Contraction Dictionary
@@ -135,16 +144,75 @@ def _find_contractions_in_text(target_text: str) -> list[dict]:
     return found
 
 
+def _clean_phonemes(ipa_str: str) -> list[str]:
+    return [t for t in tokenize_ipa(ipa_str) if t not in ("ˈ", "ˌ")]
+
+
+def _edit_distance(seq1: list[str], seq2: list[str]) -> float:
+    """Weighted edit distance trên không gian đặc trưng IPA."""
+    n, m = len(seq1), len(seq2)
+    if n == 0:
+        return float(m)
+    if m == 0:
+        return float(n)
+    dp = np.zeros((n + 1, m + 1), dtype=np.float64)
+    for i in range(1, n + 1):
+        dp[i, 0] = float(i)
+    for j in range(1, m + 1):
+        dp[0, j] = float(j)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            sub = _ipa_feature_distance(seq1[i - 1], seq2[j - 1])
+            dp[i, j] = min(
+                dp[i - 1, j - 1] + sub,
+                dp[i - 1, j] + 1.0,
+                dp[i, j - 1] + 0.8,
+            )
+    return float(dp[n, m])
+
+
+def _ipa_subsequence_similarity(needle: list[str], haystack: list[str]) -> float:
+    """Tìm độ tương đồng tốt nhất của needle trong bất kỳ cửa sổ nào của haystack."""
+    if not needle or not haystack:
+        return 0.0
+    L = len(needle)
+    min_w = max(1, L - 1)
+    max_w = min(len(haystack), L + 1)
+    if max_w < min_w:
+        dist = _edit_distance(needle, haystack)
+        return max(0.0, 1.0 - dist / max(L, len(haystack)))
+
+    best_sim = 0.0
+    for w in range(min_w, max_w + 1):
+        for start in range(0, len(haystack) - w + 1):
+            sub = haystack[start:start + w]
+            dist = _edit_distance(needle, sub)
+            sim = max(0.0, 1.0 - dist / L)
+            if sim > best_sim:
+                best_sim = sim
+    return best_sim
+
+
 def analyze(
     actual_ipa: str,
     target_text: str,
     target_type: str = "word",
+    accent: str = "US",
 ) -> ComponentResult:
     """
-    Phân tích từ rút gọn.
-    - Nếu target có contraction: kiểm tra phát âm đúng dạng rút gọn
-    - Nếu target có full form: kiểm tra người học có dùng contraction không
+    Phân tích từ rút gọn dựa trên đối chiếu IPA thực tế:
+    - Target có contraction: kiểm tra phát âm đúng dạng rút gọn, phát hiện đọc tách thành full form.
+    - Target có full form: kiểm tra phát âm khớp dạng đầy đủ hoặc dạng rút gọn tự nhiên.
     """
+    if target_type == "ipa":
+        return ComponentResult(
+            name="contracted_words",
+            score=100,
+            available=False,
+            feedback="",
+            warning="Không áp dụng cho âm đơn IPA.",
+        )
+
     contractions = _find_contractions_in_text(target_text)
 
     if not contractions:
@@ -154,46 +222,123 @@ def analyze(
             feedback="Không có từ rút gọn cần kiểm tra.",
         )
 
+    actual_tokens = _clean_phonemes(actual_ipa)
     details = []
-    score = 100
 
     for c in contractions:
-        if c["type"] == "contracted_in_target":
-            # Target dùng contraction → phải phát âm đúng dạng rút gọn
-            # Simplified: nếu actual IPA có đủ phonemes → OK
+        if not actual_tokens:
             details.append({
                 **c,
-                "is_correct": True,  # Lenient — DTW đã kiểm tra phonemes
-                "note": "Contraction trong target — đã kiểm tra qua phoneme alignment.",
+                "is_correct": False,
+                "reason": "no_actual_ipa",
+                "note": f"Không nhận diện được âm của '{c['word']}'.",
             })
-        elif c["type"] == "full_form_in_target":
-            # Target dùng full form (e.g., "going to")
-            # Nếu người nói dùng "gonna" → acceptable nhưng note
-            if c["register"] == "casual":
+            continue
+
+        contracted_ipa = get_expected_ipa(c["contracted_form"], accent=accent)
+        full_ipa = get_expected_ipa(c["full_form"], accent=accent)
+        contracted_tokens = _clean_phonemes(contracted_ipa)
+        full_tokens = _clean_phonemes(full_ipa)
+
+        # Fallback nếu eSpeak không khả dụng trong môi trường test
+        if not contracted_tokens and not full_tokens:
+            is_ok = len(actual_tokens) >= 2
+            details.append({
+                **c,
+                "is_correct": is_ok,
+                "reason": "espeak_unavailable_fallback" if is_ok else "insufficient_phonemes",
+                "note": "Đối chiếu cơ bản khi thiếu eSpeak." if is_ok else f"Thiếu âm cho '{c['word']}'.",
+            })
+            continue
+
+        sim_contracted = _ipa_subsequence_similarity(contracted_tokens, actual_tokens) if contracted_tokens else 0.0
+        sim_full = _ipa_subsequence_similarity(full_tokens, actual_tokens) if full_tokens else 0.0
+
+        if c["type"] == "contracted_in_target":
+            if sim_contracted >= 0.65 and sim_contracted >= sim_full - 0.05:
                 details.append({
                     **c,
                     "is_correct": True,
-                    "note": f"'{c['full_form']}' — dạng rút gọn '{c['contracted_form']}' có thể dùng trong nói.",
+                    "similarity": round(sim_contracted, 3),
+                    "reason": "contracted_correctly",
+                    "note": f"Phát âm đúng dạng rút gọn '{c['contracted_form']}'.",
+                })
+            elif sim_full > sim_contracted + 0.10 and sim_full >= 0.70:
+                details.append({
+                    **c,
+                    "is_correct": False,
+                    "similarity": round(sim_contracted, 3),
+                    "reason": "pronounced_full_form_instead",
+                    "note": f"Đang đọc tách thành '{c['full_form']}' thay vì rút gọn '{c['contracted_form']}'.",
                 })
             else:
+                pct = int(round(sim_contracted * 100))
                 details.append({
                     **c,
-                    "is_correct": True,
-                    "note": f"'{c['full_form']}' — có thể nói '{c['contracted_form']}' tự nhiên.",
+                    "is_correct": False,
+                    "similarity": round(sim_contracted, 3),
+                    "reason": "contraction_mispronounced",
+                    "note": f"Dạng rút gọn '{c['contracted_form']}' mới khớp {pct}%.",
                 })
 
+        elif c["type"] == "full_form_in_target":
+            if c["register"] == "casual":
+                if sim_full >= 0.65:
+                    details.append({
+                        **c,
+                        "is_correct": True,
+                        "similarity": round(sim_full, 3),
+                        "reason": "full_form_pronounced",
+                        "note": f"Phát âm rõ dạng đầy đủ '{c['full_form']}'.",
+                    })
+                elif sim_contracted >= 0.65:
+                    details.append({
+                        **c,
+                        "is_correct": True,
+                        "similarity": round(sim_contracted, 3),
+                        "reason": "casual_contraction_used",
+                        "note": f"Dùng dạng nói rút gọn '{c['contracted_form']}' (tự nhiên trong giao tiếp thân mật, tránh dùng trong văn phong trang trọng).",
+                    })
+                else:
+                    pct = int(round(max(sim_full, sim_contracted) * 100))
+                    details.append({
+                        **c,
+                        "is_correct": False,
+                        "similarity": round(max(sim_full, sim_contracted), 3),
+                        "reason": "full_form_mispronounced",
+                        "note": f"Cụm '{c['full_form']}' mới khớp {pct}%.",
+                    })
+            else:
+                best = max(sim_full, sim_contracted)
+                if best >= 0.65:
+                    used_form = c["contracted_form"] if sim_contracted > sim_full else c["full_form"]
+                    details.append({
+                        **c,
+                        "is_correct": True,
+                        "similarity": round(best, 3),
+                        "reason": "matched",
+                        "note": f"Phát âm tốt '{used_form}'.",
+                    })
+                else:
+                    pct = int(round(best * 100))
+                    details.append({
+                        **c,
+                        "is_correct": False,
+                        "similarity": round(best, 3),
+                        "reason": "mispronounced",
+                        "note": f"Cụm '{c['full_form']}' mới khớp {pct}%.",
+                    })
+
+    correct_count = sum(1 for d in details if d.get("is_correct", False))
+    score = int(round((correct_count / len(details)) * 100)) if details else 100
     wrong = [d for d in details if not d.get("is_correct", True)]
-    if wrong:
-        score = max(0, score - len(wrong) * 15)
 
     if not wrong:
-        feedback_parts = []
-        for d in details[:2]:
-            w = d.get("word", "")
-            feedback_parts.append(f"'{w}' OK")
+        feedback_parts = [f"'{d.get('word', '')}' OK" for d in details[:2]]
         feedback = "Từ rút gọn: " + ", ".join(feedback_parts) + "."
     else:
-        feedback = "Cần chú ý phát âm đúng dạng rút gọn."
+        notes = [d.get("note", "") for d in wrong[:2] if d.get("note")]
+        feedback = "Cần cải thiện từ rút gọn: " + " ".join(notes)
 
     return ComponentResult(
         name="contracted_words",

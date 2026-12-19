@@ -98,7 +98,7 @@ def analyze(
     Phân tích chunking (chia đoạn, ngắt nhịp).
     Kiểm tra: meaningful pauses, speech rate.
     """
-    if target_type == "word":
+    if target_type in ("word", "ipa"):
         return ComponentResult(
             name="chunking", score=100, available=False,
             feedback="", warning="Chunking chỉ áp dụng cho câu.",
