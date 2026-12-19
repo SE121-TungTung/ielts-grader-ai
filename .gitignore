@@ -1,4 +1,8 @@
 # File .gitignore
+*.mp3
+*.wav
+*.m4a
+data/
 
 # Môi trường ảo
 venv/
