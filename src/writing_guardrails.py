@@ -10,6 +10,7 @@ Protects the regression models against out-of-distribution inputs such as:
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Set, Tuple
 
@@ -34,9 +35,9 @@ _INJECTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 
 def round_to_half(score: float) -> float:
-    """Round a score to the nearest 0.5 and clamp to [0.0, 9.0]."""
+    """Round a score to the nearest 0.5 (IELTS half-up: .25 -> .5, .75 -> 1.0) and clamp to [0.0, 9.0]."""
     clamped = max(0.0, min(9.0, float(score)))
-    return round(clamped * 2) / 2
+    return math.floor(clamped * 2.0 + 0.5) / 2.0
 
 
 def detect_prompt_injection(essay: str) -> bool:

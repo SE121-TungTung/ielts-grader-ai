@@ -203,3 +203,29 @@ def test_empty_essay_scores_zero():
     assert meta["reason"] == "empty_or_non_english"
     assert guarded["overallScore"] == 0.0
     assert guarded["taskResponse"] == 0.0
+
+
+def test_round_to_half_uses_ielts_half_up_rounding():
+    from src.writing_guardrails import round_to_half
+
+    assert round_to_half(6.25) == 6.5
+    assert round_to_half(5.25) == 5.5
+    assert round_to_half(6.75) == 7.0
+    assert round_to_half(7.24) == 7.0
+    assert round_to_half(10.0) == 9.0
+    assert round_to_half(-1.0) == 0.0
+
+
+def test_task1_overall_band_half_up_when_average_is_6_25():
+    raw = {
+        "taskResponse": 6.0,
+        "coherenceCohesion": 6.5,
+        "lexicalResource": 6.0,
+        "grammaticalRange": 6.5,
+    }
+    essay_t1 = _make_unique_words(170)
+    guarded, meta = apply_writing_guardrails(essay_t1, TASK1_PROMPT, 1, raw)
+    assert meta["guardrail_applied"] is False
+    # (6.0 + 6.5 + 6.0 + 6.5) / 4 = 6.25 -> must round UP to 6.5 per IELTS rules
+    assert guarded["overallScore"] == 6.5
+
