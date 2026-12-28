@@ -1,0 +1,21 @@
+[run]
+branch = False
+source =
+    src
+omit =
+    src/train.py
+    src/explore.py
+    src/explore_speaking.py
+    src/clean_external_data.py
+    src/clean_external_data_task1.py
+    */__init__.py
+
+[report]
+fail_under = 80
+show_missing = True
+include =
+    src/writing_guardrails.py
+    src/pronunciation_analysis/chunking.py
+    src/pronunciation_analysis/intonation.py
+    src/pronunciation_analysis/linking.py
+    src/pronunciation_analysis/scorer.py
