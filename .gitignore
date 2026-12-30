@@ -29,3 +29,8 @@ ielts_grader_model/
 
 # File .env (chứa API keys)
 .env
+
+# Coverage & pytest
+.pytest_cache/
+.coverage
+coverage.xml
