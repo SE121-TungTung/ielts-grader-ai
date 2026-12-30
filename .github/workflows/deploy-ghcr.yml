@@ -70,6 +70,10 @@ jobs:
           script: |
             set -euo pipefail
             cd "${{ secrets.VPS_DEPLOY_DIR || '/opt/tungtung' }}"
-            docker compose -f docker-compose.prod.yml pull "${{ env.SERVICE_NAME }}"
-            docker compose -f docker-compose.prod.yml up -d --no-deps "${{ env.SERVICE_NAME }}"
+            COMPOSE_ARGS="-f docker-compose.prod.yml"
+            if [ -f docker-compose.datadog.yml ] && [ -f .env ] && grep -qE '^DD_API_KEY=.+' .env; then
+              COMPOSE_ARGS="-f docker-compose.prod.yml -f docker-compose.datadog.yml --env-file .env"
+            fi
+            docker compose $COMPOSE_ARGS pull "${{ env.SERVICE_NAME }}"
+            docker compose $COMPOSE_ARGS up -d --no-deps "${{ env.SERVICE_NAME }}"
             docker image prune -f
