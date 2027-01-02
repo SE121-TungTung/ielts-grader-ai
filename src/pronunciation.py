@@ -1,11 +1,13 @@
 import torch
 import librosa
 import numpy as np
+import math
 import os
 import re
 import traceback
 import subprocess
 import shutil
+from collections import Counter
 from typing import Optional
 from transformers import (
     Wav2Vec2ForCTC, 
@@ -403,6 +405,18 @@ def extract_ctc_alignment_timestamps(
     frame_dur = audio_duration / T
     phoneme_timestamps: list[dict] = []
 
+    V = lp_tensor.shape[1]
+    eng_mask_t = _get_english_token_mask(tok)
+    if eng_mask_t is not None and eng_mask_t.numel() == V:
+        nonblank_mask = eng_mask_t.detach().cpu().numpy().astype(bool).copy()
+    else:
+        nonblank_mask = np.ones(V, dtype=bool)
+    if 0 <= int(blank_id) < V:
+        nonblank_mask[int(blank_id)] = False
+    if not bool(nonblank_mask.any()):
+        nonblank_mask = np.ones(V, dtype=bool)
+    nonblank_ids = np.where(nonblank_mask)[0]
+
     for entry in phoneme_entries:
         cnt = entry["token_count"]
         if cnt <= 0:
@@ -414,7 +428,33 @@ def extract_ctc_alignment_timestamps(
         s_f = sub_spans[0][0]
         e_f = sub_spans[-1][1]
         mean_lp = float(np.mean([sp[2] for sp in sub_spans]))
-        phoneme_timestamps.append({
+
+        gop_vals: list[float] = []
+        competitor_counts: Counter[int] = Counter()
+        for k, sp in enumerate(sub_spans):
+            tid = flat_token_ids[t_start + k]
+            sp_s = max(0, int(sp[0]))
+            sp_e = min(T - 1, int(sp[1]))
+            if sp_e < sp_s:
+                continue
+            for f in range(sp_s, sp_e + 1):
+                nb_scores = lp_tensor[f, nonblank_ids]
+                best_pos = int(np.argmax(nb_scores))
+                best_score = float(nb_scores[best_pos])
+                best_id = int(nonblank_ids[best_pos])
+                gop_vals.append(float(lp_tensor[f, tid]) - best_score)
+                competitor_counts[best_id] += 1
+
+        gop_score = round(float(np.mean(gop_vals)), 4) if gop_vals else None
+        competitor_tok = None
+        if competitor_counts:
+            top_comp_id = competitor_counts.most_common(1)[0][0]
+            try:
+                competitor_tok = tok.convert_ids_to_tokens(int(top_comp_id))
+            except Exception:
+                competitor_tok = None
+
+        pt_dict = {
             "phoneme": entry["phoneme"],
             "word_idx": entry["word_idx"],
             "syllable_idx": entry["syllable_idx"],
@@ -424,7 +464,11 @@ def extract_ctc_alignment_timestamps(
             "is_stressed": bool(entry["is_primary_stress"] or entry["is_secondary_stress"]),
             "is_primary_stress": bool(entry["is_primary_stress"]),
             "is_secondary_stress": bool(entry["is_secondary_stress"]),
-        })
+        }
+        if gop_score is not None:
+            pt_dict["gop"] = gop_score
+            pt_dict["competitor"] = competitor_tok
+        phoneme_timestamps.append(pt_dict)
 
     # Aggregate into word_timestamps & syllable spans
     word_timestamps: list[dict] = []
@@ -510,10 +554,21 @@ def grade_pronunciation_advanced(
             print(f"AI IPA Error: {e}")
             actual_ipa = "Error"
 
+    phoneme_gop = [
+        {
+            "phoneme": p["phoneme"],
+            "gop": p.get("gop"),
+            "competitor": p.get("competitor"),
+        }
+        for p in phoneme_timestamps
+        if "gop" in p
+    ]
+
     return {
         "actual_ipa": actual_ipa,
         "expected_ipa": expected_ipa,
         "phoneme_timestamps": phoneme_timestamps,
+        "phoneme_gop": phoneme_gop,
         "word_timestamps": word_timestamps,
         "audio_duration": audio_duration,
     }
@@ -1093,14 +1148,110 @@ def compute_practice_score(phoneme_results: list[dict]) -> int:
 
 
 
+GOP_ACCEPT_THRESHOLD = float(os.getenv("PRONUNCIATION_GOP_ACCEPT", "-1.5"))
+
+
+def _phoneme_matches(p1: str, p2: str) -> bool:
+    if not p1 or not p2:
+        return False
+    n1 = _normalize_tokens([p1])
+    n2 = _normalize_tokens([p2])
+    if n1 == n2:
+        return True
+    s1 = _normalize_tokens([p1.rstrip("ː")])
+    s2 = _normalize_tokens([p2.rstrip("ː")])
+    return s1 == s2
+
+
+def fuse_dtw_with_gop(
+    dtw_results: list[dict],
+    phoneme_gop: list[dict],
+    accept_threshold: float = GOP_ACCEPT_THRESHOLD,
+) -> list[dict]:
+    """Downgrade false DTW errors when forced-alignment GOP shows the expected phoneme was produced."""
+    if not phoneme_gop:
+        return dtw_results
+
+    fused: list[dict] = []
+    gi = 0
+    n_gop = len(phoneme_gop)
+
+    for entry in dtw_results:
+        item = dict(entry)
+        et = item.get("error_type", "correct")
+        ep = item.get("phoneme_expected") or ""
+
+        if et == "insertion" or not ep:
+            fused.append(item)
+            continue
+
+        matched_gop = None
+        for j in range(gi, min(n_gop, gi + 3)):
+            if _phoneme_matches(phoneme_gop[j].get("phoneme", ""), ep):
+                matched_gop = phoneme_gop[j]
+                gi = j + 1
+                break
+
+        if (
+            matched_gop is not None
+            and matched_gop.get("gop") is not None
+            and et in ("substitution", "deletion")
+        ):
+            gop_val = float(matched_gop["gop"])
+            if gop_val >= accept_threshold:
+                item["phoneme_actual"] = ep
+                item["is_correct"] = True
+                item["error_type"] = "correct"
+                item["confidence"] = round(float(math.exp(gop_val)), 4)
+                item["accepted_by_gop"] = True
+
+        fused.append(item)
+
+    # Drop insertions sandwiched directly between two correct expected phonemes
+    cleaned: list[dict] = []
+    for idx, item in enumerate(fused):
+        if item.get("error_type") == "insertion":
+            prev_item = None
+            for p_idx in range(idx - 1, -1, -1):
+                if fused[p_idx].get("error_type") != "insertion":
+                    prev_item = fused[p_idx]
+                    break
+            next_item = None
+            for n_idx in range(idx + 1, len(fused)):
+                if fused[n_idx].get("error_type") != "insertion":
+                    next_item = fused[n_idx]
+                    break
+            if (
+                prev_item is not None
+                and next_item is not None
+                and prev_item.get("is_correct")
+                and next_item.get("is_correct")
+            ):
+                continue
+        cleaned.append(item)
+
+    return cleaned
+
+
+def build_aligned_actual_ipa(fused: list[dict]) -> str:
+    """Reconstruct actual IPA string from aligned/fused phoneme entries."""
+    parts: list[str] = []
+    for item in fused:
+        if item.get("error_type") == "deletion":
+            continue
+        ap = item.get("phoneme_actual") or ""
+        if ap:
+            parts.append(ap)
+    return "".join(parts)
+
+
 def generate_rule_feedback(error_summary: dict, phoneme_results: list[dict]) -> str:
     """
-    Sinh feedback tiếng Việt dựa trên rule theo loại lỗi.
-    Ưu tiên 5 lỗi đầu tiên quan trọng nhất (theo penalty).
+    Sinh tối đa 3 mẹo khẩu hình tiếng Việt ngắn gọn (dạng bullet '- ...').
+    Không có dòng mở đầu/kết thúc.
     """
     PRIORITY_ORDER = ["deletion", "substitution", "stress_error", "insertion"]
 
-    # Gom lỗi theo loại
     errors_by_type: dict[str, list[dict]] = {t: [] for t in PRIORITY_ORDER}
     for r in phoneme_results:
         et = r.get("error_type", "correct")
@@ -1108,67 +1259,62 @@ def generate_rule_feedback(error_summary: dict, phoneme_results: list[dict]) -> 
             errors_by_type[et].append(r)
 
     feedback_lines: list[str] = []
-    MAX_ITEMS = 5
-    count = 0
+    seen: set[tuple[str, str, str]] = set()
+    MAX_ITEMS = 3
 
     for error_type in PRIORITY_ORDER:
         for r in errors_by_type[error_type]:
-            if count >= MAX_ITEMS:
+            if len(feedback_lines) >= MAX_ITEMS:
                 break
 
             ep = r.get("phoneme_expected") or ""
             ap = r.get("phoneme_actual") or ""
+            key = (error_type, ep, ap)
+            if key in seen:
+                continue
+            seen.add(key)
 
             if error_type == "deletion":
                 if ep in ("s", "z", "t", "d", "k", "g", "l", "θ"):
-                    line = f"• Bỏ sót âm đuôi /{ep}/. Trong IELTS, nuốt phụ âm cuối làm biến đổi nghĩa từ và thì ngữ pháp. Hãy giữ khẩu hình và phát âm rõ âm đuôi này."
+                    line = f"- Đừng nuốt âm cuối /{ep}/ — giữ khẩu hình và bật rõ âm này."
                 else:
-                    line = f"• Bạn nuốt mất âm /{ep}/. Hãy mở khẩu hình và phát âm đầy đủ âm này trước khi chuyển sang âm kế tiếp."
+                    line = f"- Thiếu âm /{ep}/ — phát âm đủ trước khi chuyển sang âm kế."
             elif error_type == "substitution":
-                # Lời khuyên khẩu hình chuyên sâu dựa trên cặp âm
                 if ep in ("θ", "ð") and ap in ("s", "t", "d", "z", "f"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Cần đưa nhẹ đầu lưỡi ra kẹp giữa hai hàm răng và đẩy luồng hơi êm qua khe răng, tránh thụt lưỡi vào trong."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): đặt đầu lưỡi giữa hai hàm răng, thổi hơi nhẹ."
                 elif ep == "ʃ" and ap in ("s", "tʃ"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Cần chu tròn môi vươn về phía trước như khi ra hiệu 'suỵt', thân lưỡi nâng cao về phía vòm họng."
+                    line = f'- /ʃ/ (bạn đọc /{ap}/): chu tròn môi như khi nói "suỵt", hơi thoát liên tục.'
                 elif ep == "s" and ap == "ʃ":
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Đang chu môi quá nhiều; hãy kéo nhẹ khóe miệng sang hai bên như cười mỉm để xì luồng gió sắc."
+                    line = "- /s/ (bạn đọc /ʃ/): kéo khóe miệng sang hai bên, không chu môi."
                 elif ep in ("tʃ", "dʒ"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Nâng đầu lưỡi chạm chân răng trên để nén hơi trong 1 tích tắc rồi mới bật xát ra ngoài với môi chu tròn."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): đầu lưỡi chạm chân răng trên, nén hơi rồi bật xát."
                 elif ep == "v" and ap in ("b", "w"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Răng cửa hàm trên PHẢI chạm nhẹ vào môi dưới và đẩy luồng hơi rung, không ngậm cả hai môi lại."
+                    line = f"- /v/ (bạn đọc /{ap}/): răng trên chạm nhẹ môi dưới, rung dây thanh."
+                elif ep == "ŋ" and ap == "n":
+                    line = "- /ŋ/ (bạn đọc /n/): nâng cuống lưỡi chạm vòm mềm, để hơi thoát qua mũi."
                 elif ep == "æ" and ap in ("e", "ɑː", "ʌ"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Với âm /æ/ (a bẹt), cần hạ hàm dưới thật sâu và kéo rộng khóe miệng sang hai bên."
+                    line = f"- /æ/ (bạn đọc /{ap}/): hạ hàm sâu, kéo rộng khóe miệng."
                 elif ep in ("iː", "uː", "ɔː", "ɑː", "ɜː") and ap in ("ɪ", "ʊ", "ɒ", "ʌ", "ə"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là nguyên âm dài căng; hãy ngân dài âm ít nhất 1.5 giây và giữ cơ miệng chắc."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): nguyên âm dài — kéo dài hơn và giữ cơ miệng căng."
                 elif ep in ("p", "t", "k") and ap in ("b", "d", "g"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là âm vô thanh; nén hơi và bật luồng gió mạnh mà cổ họng hoàn toàn không rung."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): âm vô thanh — bật hơi mạnh, cổ họng không rung."
                 elif ep in ("b", "d", "g") and ap in ("p", "t", "k"):
-                    line = f"• Bạn đọc /{ap}/ thay vì /{ep}/: Âm /{ep}/ là âm hữu thanh; cần rung mạnh dây thanh quản khi bật âm."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): âm hữu thanh — rung dây thanh khi phát âm."
                 else:
-                    line = f"• Bạn đọc lệch sang /{ap}/ thay vì /{ep}/. Hãy quan sát khẩu hình mẫu: cảm nhận vị trí tiếp xúc của lưỡi và điều chỉnh độ mở của môi."
+                    line = f"- /{ep}/ (bạn đọc /{ap}/): nghe lại mẫu, chỉnh vị trí lưỡi và độ mở môi."
             elif error_type == "stress_error":
-                line = f"• Sai trọng âm tại âm /{ep}/. Hãy nâng cao độ giọng (pitch), kéo dài thời lượng và phát âm to hơn vào âm tiết mang trọng âm chính."
+                line = f"- Trọng âm rơi vào /{ep}/ — nói to, cao và dài hơn ở âm tiết này."
             elif error_type == "insertion":
                 if ap == "s":
-                    line = f"• Bạn thêm âm /s/ thừa không cần thiết (thói quen hay xì /s/ bừa bãi). Hãy ngắt âm dứt khoát theo phiên âm chuẩn."
+                    line = "- Thừa âm /s/ — ngắt âm gọn theo phiên âm chuẩn."
                 else:
-                    line = f"• Bạn thêm âm /{ap}/ thừa vào từ. Tránh chèn thêm âm đệm khi phát âm."
+                    line = f"- Thừa âm /{ap}/ — tránh chèn thêm âm đệm."
             else:
                 continue
 
             feedback_lines.append(line)
-            count += 1
 
-        if count >= MAX_ITEMS:
+        if len(feedback_lines) >= MAX_ITEMS:
             break
 
-    total_errors = sum(
-        len(v) for v in errors_by_type.values()
-    )
-
-    if not feedback_lines:
-        return "Tuyệt vời! Phát âm của bạn rất chuẩn. Hãy tiếp tục luyện tập để duy trì."
-
-    intro = f"Phát hiện {total_errors} lỗi phát âm. Một số điểm cần cải thiện:\n"
-    outro = "\nHãy luyện tập chậm từng âm một trước khi nói liên tục."
-    return intro + "\n".join(feedback_lines) + outro
+    return "\n".join(feedback_lines)
