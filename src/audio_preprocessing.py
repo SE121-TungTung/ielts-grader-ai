@@ -8,6 +8,7 @@ Bao gồm:
     3. Volume normalization
 """
 import io
+import os
 import numpy as np
 import librosa
 import soundfile as sf
@@ -24,7 +25,7 @@ except ImportError:
 def preprocess_audio(
     audio_path: str,
     target_sr: int = 16000,
-    noise_reduce: bool = True,
+    noise_reduce: bool | None = None,
     vad_trim: bool = True,
     normalize: bool = True,
     noise_sample_duration: float = 0.25,
@@ -51,7 +52,9 @@ def preprocess_audio(
     if len(y) == 0:
         return y
 
-    # 2. Noise Reduction (spectral gating)
+    # 2. Noise Reduction (spectral gating) — tắt mặc định vì có thể làm méo phụ âm xát/âm cuối
+    if noise_reduce is None:
+        noise_reduce = os.getenv("PRONUNCIATION_NOISE_REDUCTION", "false").lower() == "true"
     # Chỉ khử nhiễu khi clip đủ dài (>= 1.8s) và đoạn đầu thực sự là khoảng lặng
     # (clip từ đơn rất ngắn thường có âm đầu yếu như /θ, f, s/ nằm ngay trong 0.25s đầu)
     if noise_reduce and len(y) < int(1.8 * target_sr):

@@ -159,7 +159,7 @@ def test_scorer_wires_rule_feedback_and_ipa_mode():
     }
     with patch("src.pronunciation_analysis.scorer.grade_pronunciation_advanced", return_value=mock_ipa):
         res_word = scorer.run_full_assessment("dummy.wav", "think", target_type="word", accent="US")
-        assert "Hướng dẫn khẩu hình chi tiết" in res_word.feedback_text
+        assert "Mẹo khẩu hình" in res_word.feedback_text
         assert "/t/" in res_word.feedback_text and "/θ/" in res_word.feedback_text
 
     mock_single_ipa = {
