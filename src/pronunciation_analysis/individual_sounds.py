@@ -3,28 +3,39 @@ Component 1: Individual Sounds (Âm vị) — Weight 30%
 Wrapper quanh DTW phoneme alignment engine đã có trong pronunciation.py.
 """
 
+import os
 from . import ComponentResult
 
 try:
     from src.pronunciation import (
         align_phonemes_dtw,
         compute_practice_score,
+        fuse_dtw_with_gop,
     )
 except ImportError:
     from pronunciation import (
         align_phonemes_dtw,
         compute_practice_score,
+        fuse_dtw_with_gop,
     )
 
 
-def analyze(actual_ipa: str, expected_ipa: str) -> ComponentResult:
+def analyze(
+    actual_ipa: str,
+    expected_ipa: str,
+    phoneme_gop: list[dict] | None = None,
+) -> ComponentResult:
     """
     Phân tích từng âm vị: substitution, deletion, insertion.
+    Tùy chọn kết hợp GOP từ forced alignment để giảm báo lỗi nhầm.
 
     Returns:
         ComponentResult với score 0-100, details = list phoneme alignment results.
     """
     results = align_phonemes_dtw(actual_ipa, expected_ipa)
+    gop_enabled = os.getenv("PRONUNCIATION_GOP_FUSION", "true").lower() == "true"
+    if phoneme_gop and gop_enabled:
+        results = fuse_dtw_with_gop(results, phoneme_gop)
     score = compute_practice_score(results)
 
     # Sinh feedback tiếng Việt ngắn gọn cho component này

@@ -20,12 +20,14 @@ from . import (
 
 try:
     from src.pronunciation import (
+        build_aligned_actual_ipa,
         grade_pronunciation_advanced,
         get_expected_ipa,
         generate_rule_feedback,
     )
 except ImportError:
     from pronunciation import (
+        build_aligned_actual_ipa,
         grade_pronunciation_advanced,
         get_expected_ipa,
         generate_rule_feedback,
@@ -118,6 +120,7 @@ def run_full_assessment(
     actual_ipa = ipa_data.get("actual_ipa", "N/A")
     expected_ipa = ipa_data.get("expected_ipa", "N/A")
     word_timestamps = ipa_data.get("word_timestamps")
+    phoneme_gop = ipa_data.get("phoneme_gop") or []
 
     # 2. Run all 7 components
     components: dict[str, ComponentResult] = {}
@@ -126,6 +129,12 @@ def run_full_assessment(
     components["individual_sounds"] = individual_sounds.analyze(
         actual_ipa=actual_ipa,
         expected_ipa=expected_ipa,
+        phoneme_gop=phoneme_gop,
+    )
+    display_actual = (
+        build_aligned_actual_ipa(components["individual_sounds"].details) or actual_ipa
+        if phoneme_gop
+        else actual_ipa
     )
 
     # C2: Word Stress (luôn chạy trừ ipa)
@@ -147,7 +156,7 @@ def run_full_assessment(
 
     # C4: Linking (sentence/phrase)
     components["linking"] = linking.analyze(
-        actual_ipa=actual_ipa,
+        actual_ipa=display_actual,
         expected_ipa=expected_ipa,
         target_text=target_text,
         target_type=target_type,
@@ -169,7 +178,7 @@ def run_full_assessment(
 
     # C7: Contracted Words (luôn chạy trừ ipa)
     components["contracted_words"] = contracted_words.analyze(
-        actual_ipa=actual_ipa,
+        actual_ipa=display_actual,
         target_text=target_text,
         target_type=target_type,
         accent=accent,
@@ -202,33 +211,42 @@ def run_full_assessment(
 
     overall_score = max(0, min(100, overall_score))
 
-    # 4. Aggregate feedback (bao gồm rule feedback khẩu hình chuyên sâu)
-    feedback_sections = []
+    # 4. Aggregate concise feedback
+    failing: list[str] = []
+    passed: list[str] = []
     for name in [
         "individual_sounds", "word_stress", "sentence_stress",
         "linking", "intonation", "chunking", "contracted_words",
     ]:
         comp = components.get(name)
-        if comp and comp.available and comp.feedback:
-            label = _COMPONENT_LABELS.get(name, name)
-            score_str = f"[{comp.score}/100]" if comp.score < 90 else "[Đạt]"
-            feedback_sections.append(f"**{label}** {score_str}: {comp.feedback}")
+        if not (comp and comp.available):
+            continue
+        label = _COMPONENT_LABELS.get(name, name)
+        if comp.score >= 90:
+            passed.append(label)
+        elif comp.feedback:
+            failing.append(f"**{label}** [{comp.score}/100]: {comp.feedback}")
 
     c1_comp = components.get("individual_sounds")
     c1_details = c1_comp.details if c1_comp else []
+    tips = ""
     if c1_details and any(r.get("error_type", "correct") != "correct" for r in c1_details):
         error_summary: dict[str, int] = {}
         for r in c1_details:
             et = r.get("error_type", "correct")
             error_summary[et] = error_summary.get(et, 0) + 1
-        rule_feedback = generate_rule_feedback(error_summary, c1_details)
-        if rule_feedback:
-            feedback_sections.append(f"\n**Hướng dẫn khẩu hình chi tiết**:\n{rule_feedback}")
+        tips = generate_rule_feedback(error_summary, c1_details)
 
-    if not feedback_sections:
+    sections = list(failing)
+    if passed:
+        sections.append("**Đạt chuẩn**: " + ", ".join(passed) + ".")
+    if tips:
+        sections.append("**Mẹo khẩu hình**:\n" + tips)
+
+    if not failing and not tips:
         feedback_text = "Tuyệt vời! Phát âm chính xác ở tất cả các thành phần."
     else:
-        feedback_text = "\n".join(feedback_sections)
+        feedback_text = "\n".join(sections)
 
     return PronunciationScore(
         overall_score=overall_score,
@@ -236,7 +254,7 @@ def run_full_assessment(
         component_scores=component_scores,
         weights_used=weights,
         feedback_text=feedback_text,
-        actual_ipa=actual_ipa,
+        actual_ipa=display_actual,
         expected_ipa=expected_ipa,
         target_type=target_type,
     )
