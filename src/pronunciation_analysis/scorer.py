@@ -134,9 +134,10 @@ def run_full_assessment(
         expected_ipa=expected_ipa,
         phoneme_gop=phoneme_gop,
     )
+    c1_details_initial = components["individual_sounds"].details
     display_actual = (
-        build_aligned_actual_ipa(components["individual_sounds"].details) or actual_ipa
-        if phoneme_gop
+        build_aligned_actual_ipa(c1_details_initial, expected_ipa) or actual_ipa
+        if c1_details_initial and actual_ipa not in ("", "N/A", "Error")
         else actual_ipa
     )
 
