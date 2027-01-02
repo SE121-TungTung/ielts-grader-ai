@@ -66,6 +66,9 @@ WEIGHTS_IPA = {
     "individual_sounds":  1.0,
 }
 
+WRONG_WORD_GUARD_THRESHOLD = 50
+WRONG_WORD_GUARD_MARGIN = 10
+
 
 def _get_weights(target_type: str) -> dict[str, float]:
     """Lấy bộ trọng số phù hợp với target_type."""
@@ -210,6 +213,17 @@ def run_full_assessment(
         overall_score = 0
 
     overall_score = max(0, min(100, overall_score))
+
+    # Wrong-word guard: khi phần lớn âm vị sai (đọc sai từ / câu), các tiêu chí phụ
+    # (trọng âm, từ rút gọn, ngữ điệu...) không còn ý nghĩa và không được nâng điểm tổng.
+    c1_guard = components.get("individual_sounds")
+    if (
+        target_type != "ipa"
+        and c1_guard is not None
+        and c1_guard.available
+        and c1_guard.score < WRONG_WORD_GUARD_THRESHOLD
+    ):
+        overall_score = min(overall_score, c1_guard.score + WRONG_WORD_GUARD_MARGIN)
 
     # 4. Aggregate concise feedback
     failing: list[str] = []
