@@ -61,3 +61,32 @@ def test_generate_rule_feedback_is_concise_and_covers_th_and_ng():
     assert "Phát hiện" not in text
     assert "đầu lưỡi" in text
     assert "cuống lưỡi" in text
+
+
+def test_wrong_word_guard_caps_overall_score():
+    from unittest.mock import patch
+    from src.pronunciation_analysis import ComponentResult, scorer
+
+    mock_ipa = {
+        "actual_ipa": "kamftəbol",
+        "expected_ipa": "vˈɛdʒɪɾəbəl",
+        "phoneme_gop": [],
+        "phoneme_timestamps": [],
+        "word_timestamps": [],
+        "audio_duration": 0.8,
+    }
+    mock_stress = ComponentResult(
+        name="word_stress",
+        score=100,
+        details=[],
+        feedback="ok",
+        available=True,
+    )
+    with (
+        patch("src.pronunciation_analysis.scorer.grade_pronunciation_advanced", return_value=mock_ipa),
+        patch("src.pronunciation_analysis.scorer.word_stress.analyze", return_value=mock_stress),
+    ):
+        res = scorer.run_full_assessment("dummy.wav", "vegetable", target_type="word", accent="US")
+
+    assert res.component_scores["individual_sounds"] < 50
+    assert res.overall_score <= res.component_scores["individual_sounds"] + 10
