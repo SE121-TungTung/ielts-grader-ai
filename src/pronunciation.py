@@ -1233,16 +1233,89 @@ def fuse_dtw_with_gop(
     return cleaned
 
 
-def build_aligned_actual_ipa(fused: list[dict]) -> str:
-    """Reconstruct actual IPA string from aligned/fused phoneme entries."""
-    parts: list[str] = []
+def build_aligned_actual_ipa(fused: list[dict], expected_ipa: str = "") -> str:
+    """Reconstruct actual IPA string from aligned/fused phoneme entries,
+    projecting word-boundary spaces from expected_ipa when multi-word."""
+    if not fused:
+        return ""
+
+    def _flat_join() -> str:
+        parts: list[str] = []
+        for item in fused:
+            if item.get("error_type") == "deletion":
+                continue
+            ap = item.get("phoneme_actual") or ""
+            if ap:
+                parts.append(ap)
+        return "".join(parts)
+
+    if not expected_ipa or expected_ipa in ("N/A", "Error"):
+        return _flat_join()
+
+    raw_words = [w for w in expected_ipa.strip().split() if w]
+    if len(raw_words) <= 1:
+        return _flat_join()
+
+    _stress = {"ˈ", "ˌ"}
+    word_lengths = [
+        len([tok for tok in tokenize_ipa(w) if tok not in _stress])
+        for w in raw_words
+    ]
+    word_lengths = [ln for ln in word_lengths if ln > 0]
+    if len(word_lengths) <= 1:
+        return _flat_join()
+
+    expected_entry_count = sum(
+        1 for item in fused if item.get("error_type") != "insertion"
+    )
+    if expected_entry_count != sum(word_lengths):
+        return _flat_join()
+
+    word_buffers: list[list[str]] = [[] for _ in word_lengths]
+    word_idx = 0
+    consumed_in_word = 0
+
     for item in fused:
-        if item.get("error_type") == "deletion":
-            continue
+        et = item.get("error_type", "correct")
         ap = item.get("phoneme_actual") or ""
-        if ap:
-            parts.append(ap)
-    return "".join(parts)
+
+        if et == "insertion":
+            target_w = (
+                0
+                if (word_idx == 0 and consumed_in_word == 0)
+                else (word_idx if consumed_in_word > 0 else max(0, word_idx - 1))
+            )
+            if ap:
+                word_buffers[target_w].append(ap)
+            continue
+
+        while (
+            word_idx < len(word_lengths) - 1
+            and consumed_in_word >= word_lengths[word_idx]
+        ):
+            word_idx += 1
+            consumed_in_word = 0
+
+        if et != "deletion" and ap:
+            word_buffers[word_idx].append(ap)
+        consumed_in_word += 1
+
+    non_empty_words = ["".join(buf) for buf in word_buffers if buf]
+    return " ".join(non_empty_words)
+
+
+def project_word_spaces_to_actual_ipa(actual_ipa: str, expected_ipa: str) -> str:
+    """Project word boundaries from expected_ipa onto raw actual_ipa via DTW."""
+    if (
+        not actual_ipa
+        or actual_ipa in ("N/A", "Error")
+        or not expected_ipa
+        or expected_ipa in ("N/A", "Error")
+        or " " not in expected_ipa.strip()
+    ):
+        return actual_ipa
+    aligned = align_phonemes_dtw(actual_ipa, expected_ipa)
+    return build_aligned_actual_ipa(aligned, expected_ipa) or actual_ipa
 
 
 def generate_rule_feedback(error_summary: dict, phoneme_results: list[dict]) -> str:

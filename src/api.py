@@ -42,6 +42,7 @@ try:
         compute_practice_score,
         generate_rule_feedback,
         analyze_sentence_stress,
+        project_word_spaces_to_actual_ipa,
     )
 except ImportError:
     from pronunciation import (
@@ -50,6 +51,7 @@ except ImportError:
         compute_practice_score,
         generate_rule_feedback,
         analyze_sentence_stress,
+        project_word_spaces_to_actual_ipa,
     )
 
 # Audio preprocessing pipeline
@@ -903,6 +905,14 @@ async def grade_speaking(
         overall = round_to_half((criteria.fluencyCoherence + criteria.lexicalResource +
                                  criteria.grammaticalRange + criteria.pronunciation) / 4.0)
 
+        raw_actual_ipa = ipa_data.get("actual_ipa") if isinstance(ipa_data, dict) else None
+        raw_expected_ipa = ipa_data.get("expected_ipa") if isinstance(ipa_data, dict) else None
+        spaced_actual_ipa = (
+            project_word_spaces_to_actual_ipa(raw_actual_ipa, raw_expected_ipa)
+            if raw_actual_ipa and raw_expected_ipa
+            else raw_actual_ipa
+        )
+
         return SpeakingResponse(
             overallScore=overall,
             transcript=transcript,
@@ -918,8 +928,8 @@ async def grade_speaking(
                 duration_seconds=round(float(duration), 1),
                 word_count=int(word_count),
             ),
-            expectedIpa=ipa_data.get("expected_ipa") if isinstance(ipa_data, dict) else None,
-            actualIpa=ipa_data.get("actual_ipa") if isinstance(ipa_data, dict) else None,
+            expectedIpa=raw_expected_ipa,
+            actualIpa=spaced_actual_ipa,
             feedbackSource=str(gpt_result.get("feedbackSource") or "openai"),
         )
 

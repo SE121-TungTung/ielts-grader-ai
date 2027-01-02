@@ -90,3 +90,85 @@ def test_wrong_word_guard_caps_overall_score():
 
     assert res.component_scores["individual_sounds"] < 50
     assert res.overall_score <= res.component_scores["individual_sounds"] + 10
+
+
+def test_build_aligned_actual_ipa_projects_word_spaces_on_sentence():
+    from src.pronunciation import (
+        align_phonemes_dtw,
+        project_word_spaces_to_actual_ipa,
+        tokenize_ipa,
+    )
+
+    expected_ipa = "ðə wˈɛðɚ θɹuːˈaʊt ðə jˈɪɹ vˈɛɹiz sɪɡnˈɪfɪkəntli"
+    actual_ipa = "ðəwɛðfɹuːaʊtðəjɪɹwɹaɪzsɪgnɪfɪkəntli"
+
+    dtw = align_phonemes_dtw(actual_ipa, expected_ipa)
+    spaced = build_aligned_actual_ipa(dtw, expected_ipa)
+    spaced_via_helper = project_word_spaces_to_actual_ipa(actual_ipa, expected_ipa)
+
+    assert spaced == spaced_via_helper
+    assert len(spaced.split(" ")) == 7
+    assert "  " not in spaced
+    assert tokenize_ipa(spaced) == tokenize_ipa(actual_ipa)
+
+
+def test_build_aligned_actual_ipa_handles_deleted_word_and_insertions():
+    expected_ipa = "aɪ lʌv juː"
+    fused = [
+        {"phoneme_expected": "aɪ", "phoneme_actual": "aɪ", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": None, "phoneme_actual": "ə", "is_correct": False, "error_type": "insertion"},
+        {"phoneme_expected": "l", "phoneme_actual": None, "is_correct": False, "error_type": "deletion"},
+        {"phoneme_expected": "ʌ", "phoneme_actual": None, "is_correct": False, "error_type": "deletion"},
+        {"phoneme_expected": "v", "phoneme_actual": None, "is_correct": False, "error_type": "deletion"},
+        {"phoneme_expected": "j", "phoneme_actual": "j", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "uː", "phoneme_actual": "uː", "is_correct": True, "error_type": "correct"},
+    ]
+    spaced = build_aligned_actual_ipa(fused, expected_ipa)
+    assert "  " not in spaced
+    assert spaced == "aɪə juː"
+
+    fused_edge = [
+        {"phoneme_expected": None, "phoneme_actual": "h", "is_correct": False, "error_type": "insertion"},
+        {"phoneme_expected": "aɪ", "phoneme_actual": "aɪ", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "l", "phoneme_actual": "l", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "ʌ", "phoneme_actual": "ʌ", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "v", "phoneme_actual": "v", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "j", "phoneme_actual": "j", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": "uː", "phoneme_actual": "uː", "is_correct": True, "error_type": "correct"},
+        {"phoneme_expected": None, "phoneme_actual": "s", "is_correct": False, "error_type": "insertion"},
+    ]
+    assert build_aligned_actual_ipa(fused_edge, expected_ipa) == "haɪ lʌv juːs"
+    assert build_aligned_actual_ipa(fused_edge) == "haɪlʌvjuːs"
+
+
+def test_scorer_outputs_word_spaced_actual_ipa_even_without_gop():
+    from unittest.mock import patch
+    from src.pronunciation_analysis import ComponentResult, scorer
+
+    mock_ipa = {
+        "actual_ipa": "ðəwɛðfɹuːaʊt",
+        "expected_ipa": "ðə wˈɛðɚ θɹuːˈaʊt",
+        "phoneme_gop": [],
+        "phoneme_timestamps": [],
+        "word_timestamps": [],
+        "audio_duration": 1.2,
+    }
+    ok_stress = ComponentResult(name="word_stress", score=100, details=[], feedback="ok", available=True)
+    ok_intonation = ComponentResult(name="intonation", score=100, details=[], feedback="ok", available=True)
+    ok_chunking = ComponentResult(name="chunking", score=100, details=[], feedback="ok", available=True)
+
+    with (
+        patch("src.pronunciation_analysis.scorer.grade_pronunciation_advanced", return_value=mock_ipa),
+        patch("src.pronunciation_analysis.scorer.word_stress.analyze", return_value=ok_stress),
+        patch("src.pronunciation_analysis.scorer.intonation.analyze", return_value=ok_intonation),
+        patch("src.pronunciation_analysis.scorer.chunking.analyze", return_value=ok_chunking),
+    ):
+        res = scorer.run_full_assessment(
+            "dummy.wav",
+            "the weather throughout",
+            target_type="phrase",
+            accent="US",
+        )
+
+    assert " " in res.actual_ipa
+    assert len(res.actual_ipa.split(" ")) == 3
